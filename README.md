@@ -68,12 +68,12 @@ Environment:
 API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identity.list`,
 `identity.link`, `event.list`, `event.get`, `event.verify`, `certificate.issue`,
 `certificate.list`, `certificate.verify`, `certificate.status_list`, `certificate.revoke`,
-`application.submit`,
-`application.transition`, `application.get`, `application.list`, `key.rotate`.
+`application.submit`, `application.transition`, `application.get`, `application.list`,
+`totp.enroll`, `totp.verify`, `notification.send`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
-`certificate.revoke`, `application.submit`, `application.transition`, `key.rotate`)
-require an `Authorization: Bearer <session>` header.
+`certificate.revoke`, `application.submit`, `application.transition`, `totp.enroll`,
+`notification.send`, `key.rotate`) require an `Authorization: Bearer <session>` header.
 
 Web UI: `/applications` has a submit form and per-row workflow buttons (uses the session
 token from `/auth`); `/certificates` shows each credential's status (active / revoked).

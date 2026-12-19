@@ -1,7 +1,7 @@
 //! HTTP layer: axum + Maud server-side rendering + HTMX fragments,
 //! on top of the core primitives in `egov-core`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +18,8 @@ use egov_core::event_log::{EventLog, LogError};
 use egov_core::identity::{
     Identity, IdentityError, IdentityId, IdentityStore, InMemoryIdentityStore,
 };
+use egov_core::notify::{Channel, Notification, Notifier};
+use egov_core::otp;
 use egov_core::vc::{
     Credential, ISSUER_DID, SignedCredential, SignedStatusList, StatusList2021,
     build_revocation_list,
@@ -57,11 +59,27 @@ pub struct App {
     pub(crate) issuance_keys: Vec<SigningKey>,
     pub(crate) events_db: Option<Database>,
     pub(crate) auth: AuthState,
+    pub(crate) totp_secrets: HashMap<IdentityId, Vec<u8>>,
+    pub(crate) notifier: Box<dyn Notifier>,
 }
 
 impl Default for App {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct ConsoleNotifier;
+
+impl Notifier for ConsoleNotifier {
+    fn send(&self, notification: &Notification) -> Result<(), String> {
+        tracing::info!(
+            to = %notification.to,
+            channel = ?notification.channel,
+            "notification: {}",
+            notification.message
+        );
+        Ok(())
     }
 }
 
@@ -74,6 +92,8 @@ impl App {
             issuance_keys: vec![EventLog::generate_key()],
             events_db: None,
             auth: AuthState::new(),
+            totp_secrets: HashMap::new(),
+            notifier: Box::new(ConsoleNotifier),
         }
     }
 
@@ -115,6 +135,8 @@ impl App {
             issuance_keys,
             events_db: Some(db),
             auth,
+            totp_secrets: HashMap::new(),
+            notifier: Box::new(ConsoleNotifier),
         })
     }
 
@@ -552,6 +574,106 @@ impl App {
             "application.list" => {
                 ResponseEnvelope::ok(request, json!({ "applications": self.applications() }))
             }
+            "totp.enroll" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&subject).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown subject {subject}"),
+                    );
+                }
+                let secret = otp::generate_secret();
+                let secret_base32 = otp::base32_encode(&secret);
+                let otpauth_uri =
+                    otp::otpauth_uri("E-Government", &subject.to_string(), &secret_base32);
+                self.totp_secrets.insert(subject.clone(), secret);
+                self.append_event(
+                    "totp.enrolled",
+                    request.actor.clone(),
+                    json!({ "subject": subject }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "enrolled": true, "secret": secret_base32, "otpauth_uri": otpauth_uri }),
+                )
+            }
+            "totp.verify" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let Some(code) = request.payload.get("code").and_then(Value::as_u64) else {
+                    return ResponseEnvelope::rejected(request, "payload.code is required");
+                };
+                let now = Utc::now().timestamp().max(0) as u64;
+                let valid = self.totp_secrets.get(&subject).is_some_and(|secret| {
+                    otp::verify_totp(secret, code as u32, now, otp::STEP_SECS, otp::DIGITS, 1)
+                });
+                self.append_event(
+                    if valid {
+                        "totp.verified"
+                    } else {
+                        "totp.rejected"
+                    },
+                    request.actor.clone(),
+                    json!({ "subject": subject }),
+                );
+                ResponseEnvelope::ok(request, json!({ "valid": valid }))
+            }
+            "notification.send" => {
+                let Some(channel_raw) = request.payload.get("channel").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.channel is required");
+                };
+                let channel = match channel_raw {
+                    "sms" => Channel::Sms,
+                    "email" => Channel::Email,
+                    "push" => Channel::Push,
+                    other => {
+                        return ResponseEnvelope::rejected(
+                            request,
+                            format!("unknown channel: {other}"),
+                        );
+                    }
+                };
+                let Some(to) = request.payload.get("to").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.to is required");
+                };
+                let message = request
+                    .payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let notification = Notification {
+                    to: to.to_string(),
+                    channel,
+                    message: message.to_string(),
+                };
+                match self.notifier.send(&notification) {
+                    Ok(()) => {
+                        self.append_event(
+                            "notification.sent",
+                            request.actor.clone(),
+                            json!({ "channel": channel, "to": to }),
+                        );
+                        ResponseEnvelope::ok(request, json!({ "sent": true }))
+                    }
+                    Err(err) => {
+                        ResponseEnvelope::rejected(request, format!("notification failed: {err}"))
+                    }
+                }
+            }
             "key.rotate" => {
                 let new_key = EventLog::generate_key();
                 let public_hex = hex::encode(new_key.verifying_key().to_bytes());
@@ -657,6 +779,8 @@ fn is_sensitive(action: &str) -> bool {
             | "certificate.revoke"
             | "application.submit"
             | "application.transition"
+            | "totp.enroll"
+            | "notification.send"
             | "key.rotate"
     )
 }

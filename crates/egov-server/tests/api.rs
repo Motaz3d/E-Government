@@ -836,3 +836,101 @@ async fn status_list_marks_revoked_credential() {
     // index 0 revoked (bit 0 set), index 1 active (bit 1 clear) -> 0b1000_0000 -> "gA"
     assert_eq!(status_list["encodedList"], "gA");
 }
+
+#[tokio::test]
+async fn totp_enroll_and_verify() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let subject = IdentityId::derive("LU-1990-0001");
+
+    let enroll = RequestEnvelope::new(
+        actor(),
+        "totp.enroll",
+        serde_json::json!({ "subject_id": subject }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &enroll, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    let secret_b32 = envelope.payload["secret"].as_str().unwrap().to_string();
+    assert!(
+        envelope.payload["otpauth_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("otpauth://totp/")
+    );
+
+    let secret = egov_core::otp::base32_decode(&secret_b32).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = egov_core::otp::totp(
+        &secret,
+        now / egov_core::otp::STEP_SECS,
+        egov_core::otp::DIGITS,
+    );
+
+    let verify = RequestEnvelope::new(
+        actor(),
+        "totp.verify",
+        serde_json::json!({ "subject_id": subject, "code": code }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["valid"], true);
+
+    let bad = RequestEnvelope::new(
+        actor(),
+        "totp.verify",
+        serde_json::json!({ "subject_id": subject, "code": 999999 }),
+    );
+    let response = app.oneshot(post_json("/api/requests", &bad)).await.unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["valid"], false);
+}
+
+#[tokio::test]
+async fn notification_send_records_event() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let send = RequestEnvelope::new(
+        actor(),
+        "notification.send",
+        serde_json::json!({ "channel": "sms", "to": "+352600000000", "message": "Your code is 123456" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &send, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["sent"], true);
+
+    let response = app
+        .oneshot(Request::get("/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = body_string(response).await;
+    assert!(html.contains("notification.sent"));
+}
