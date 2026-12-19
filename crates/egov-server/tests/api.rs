@@ -1811,3 +1811,137 @@ async fn document_rfc3161_requires_tsa_url() {
     let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
     assert_eq!(envelope.status, Status::Rejected);
 }
+
+#[tokio::test]
+async fn lifeevent_marriage_composite() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let marriage = RequestEnvelope::new(
+        actor(),
+        "lifeevent.marriage",
+        serde_json::json!({ "spouse_a": "LU-1990-0001", "spouse_b": "LU-1990-0002" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &marriage, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(
+        envelope.payload["credential"]["claims"]["spouse"]
+            .as_str()
+            .unwrap(),
+        IdentityId::derive("LU-1990-0002").as_str()
+    );
+}
+
+#[tokio::test]
+async fn lifeevent_death_revokes_credentials() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let issue = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({ "subject_id": IdentityId::derive("LU-1990-0001"), "type": "IdentityCard", "claims": { "name": "Ada" } }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &issue, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let credential = envelope.payload["credential"].clone();
+
+    let death = RequestEnvelope::new(
+        actor(),
+        "lifeevent.death",
+        serde_json::json!({ "registry_key": "LU-1990-0001" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &death, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["revoked_credentials"], 1);
+
+    let verify = RequestEnvelope::new(
+        actor(),
+        "certificate.verify",
+        serde_json::json!({ "credential": credential }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["revoked"], true);
+    assert_eq!(envelope.payload["verified"], false);
+}
+
+#[tokio::test]
+async fn application_submit_requires_delegation() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    for (key, name) in [("LU-1990-0001", "Citizen"), ("LU-1990-0002", "Delegate")] {
+        let register = RequestEnvelope::new(
+            actor(),
+            "identity.register",
+            serde_json::json!({ "registry_key": key, "display_name": name }),
+        );
+        let _ = app
+            .clone()
+            .oneshot(post_json_auth("/api/requests", &register, &token))
+            .await
+            .unwrap();
+    }
+    let subject = IdentityId::derive("LU-1990-0001");
+    let delegate = IdentityId::derive("LU-1990-0002");
+
+    let submit = RequestEnvelope::new(
+        actor(),
+        "application.submit",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "service": "residence", "delegate_id": delegate }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &submit, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+
+    let grant = RequestEnvelope::new(
+        actor(),
+        "delegation.grant",
+        serde_json::json!({ "principal_id": subject, "delegate_id": delegate, "scope": ["application"] }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &grant, &token))
+        .await
+        .unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &submit, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+}

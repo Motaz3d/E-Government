@@ -573,6 +573,20 @@ impl App {
                         format!("unknown subject {subject}"),
                     );
                 }
+                if let Some(delegate_raw) =
+                    request.payload.get("delegate_id").and_then(Value::as_str)
+                {
+                    let delegate = match IdentityId::parse(delegate_raw) {
+                        Ok(delegate) => delegate,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    };
+                    if !self.delegated(&subject, &delegate, "application") {
+                        return ResponseEnvelope::rejected(
+                            request,
+                            "no active delegation for application",
+                        );
+                    }
+                }
                 let service = request
                     .payload
                     .get("service")
@@ -1100,6 +1114,20 @@ impl App {
                 };
                 if self.identities.get(&payer).is_none() {
                     return ResponseEnvelope::not_found(request, format!("unknown payer {payer}"));
+                }
+                if let Some(delegate_raw) =
+                    request.payload.get("delegate_id").and_then(Value::as_str)
+                {
+                    let delegate = match IdentityId::parse(delegate_raw) {
+                        Ok(delegate) => delegate,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    };
+                    if !self.delegated(&payer, &delegate, "payment") {
+                        return ResponseEnvelope::rejected(
+                            request,
+                            "no active delegation for payment",
+                        );
+                    }
                 }
                 let amount = request
                     .payload
@@ -1836,15 +1864,110 @@ impl App {
                                 "failed to read TSA response",
                             );
                         }
+                        let status = egov_core::timestamp::parse_timestamp_response_status(&body);
                         ResponseEnvelope::ok(
                             request,
-                            json!({ "timestamp_response_b64": STANDARD.encode(body) }),
+                            json!({
+                                "timestamp_response_b64": STANDARD.encode(body),
+                                "status": status,
+                            }),
                         )
                     }
                     Err(err) => {
                         ResponseEnvelope::rejected(request, format!("TSA transport error: {err}"))
                     }
                 }
+            }
+            "lifeevent.marriage" => {
+                let Some(a_key) = request.payload.get("spouse_a").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.spouse_a is required");
+                };
+                let Some(b_key) = request.payload.get("spouse_b").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.spouse_b is required");
+                };
+                let a = IdentityId::derive(a_key);
+                let b = IdentityId::derive(b_key);
+                for (key, subject) in [(a_key, &a), (b_key, &b)] {
+                    if self.identities.get(subject).is_none()
+                        && let Err(err) = self.register_identity(key, key, &request.actor)
+                    {
+                        return ResponseEnvelope::rejected(request, err.to_string());
+                    }
+                }
+                let credential = self.issue_credential(
+                    a.clone(),
+                    "MarriageCertificate",
+                    json!({ "spouse": b }),
+                    &request.actor,
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "spouse_a": a, "spouse_b": b, "credential": credential }),
+                )
+            }
+            "lifeevent.relocation" => {
+                let Some(registry_key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.registry_key is required");
+                };
+                let Some(new_address) = request.payload.get("new_address").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.new_address is required");
+                };
+                let subject = IdentityId::derive(registry_key);
+                if self.identities.get(&subject).is_none()
+                    && let Err(err) =
+                        self.register_identity(registry_key, registry_key, &request.actor)
+                {
+                    return ResponseEnvelope::rejected(request, err.to_string());
+                }
+                let credential = self.issue_credential(
+                    subject.clone(),
+                    "ResidenceCertificate",
+                    json!({ "address": new_address }),
+                    &request.actor,
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "identity": subject, "credential": credential }),
+                )
+            }
+            "lifeevent.death" => {
+                let Some(registry_key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.registry_key is required");
+                };
+                let subject = IdentityId::derive(registry_key);
+                if self.identities.get(&subject).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown subject {subject}"),
+                    );
+                }
+                self.append_event(
+                    "lifeevent.death",
+                    request.actor.clone(),
+                    json!({ "subject_id": subject }),
+                );
+                let credential_ids: Vec<String> = self
+                    .issued_credentials()
+                    .into_iter()
+                    .filter(|c| c.credential.subject == subject)
+                    .map(|c| c.credential.id.clone())
+                    .collect();
+                for id in &credential_ids {
+                    self.append_event(
+                        "certificate.revoked",
+                        request.actor.clone(),
+                        json!({ "credential_id": id, "reason": "deceased" }),
+                    );
+                }
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "recorded": true, "revoked_credentials": credential_ids.len() }),
+                )
             }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
@@ -1969,6 +2092,41 @@ impl App {
     pub fn consents(&self) -> Vec<Consent> {
         Consent::project(self.log.events(), Utc::now())
     }
+
+    /// Issue and record a credential (helper for composite life events).
+    fn issue_credential(
+        &mut self,
+        subject: IdentityId,
+        credential_type: &str,
+        claims: Value,
+        actor: &IdentityId,
+    ) -> SignedCredential {
+        let issuer = IdentityId::parse(ISSUER_DID).expect("static issuer DID");
+        let credential = Credential::new(issuer, subject.clone(), credential_type, claims);
+        let signed = SignedCredential::issue(
+            credential,
+            self.issuance_keys
+                .last()
+                .expect("at least one issuance key"),
+        );
+        self.append_event(
+            "certificate.issued",
+            actor.clone(),
+            json!({ "credential": signed.clone(), "subject": subject }),
+        );
+        signed
+    }
+
+    /// Whether an active delegation lets `delegate` act for `principal` on `scope`.
+    pub fn delegated(&self, principal: &IdentityId, delegate: &IdentityId, scope: &str) -> bool {
+        let now = Utc::now();
+        Delegation::project(self.log.events(), now).iter().any(|d| {
+            d.principal == *principal
+                && d.delegate == *delegate
+                && d.is_active(now)
+                && d.covers(scope)
+        })
+    }
 }
 
 fn is_sensitive(action: &str) -> bool {
@@ -1989,6 +2147,9 @@ fn is_sensitive(action: &str) -> bool {
             | "delegation.grant"
             | "delegation.revoke"
             | "lifeevent.birth"
+            | "lifeevent.marriage"
+            | "lifeevent.relocation"
+            | "lifeevent.death"
             | "totp.enroll"
             | "notification.send"
             | "payment.initiate"

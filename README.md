@@ -83,14 +83,16 @@ API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identi
 `wallet.list`, `wallet.disclose`, `wallet.verify`,
 `service.register`, `service.list`, `service.get`, `service.discover`,
 `document.sign`, `document.verify`, `document.timestamp`, `document.verify_timestamp`, `document.rfc3161`,
-`data.exchange`, `delegation.grant`, `delegation.revoke`, `delegation.list`, `delegation.check`, `lifeevent.birth`,
+`data.exchange`, `delegation.grant`, `delegation.revoke`, `delegation.list`, `delegation.check`,
+`lifeevent.birth`, `lifeevent.marriage`, `lifeevent.relocation`, `lifeevent.death`,
 `totp.enroll`, `totp.verify`, `notification.send`, `payment.initiate`, `payment.settle`,
 `payment.refund`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
 `certificate.revoke`, `application.submit`, `application.transition`, `consent.grant`,
 `consent.revoke`, `wallet.disclose`, `service.register`, `document.sign`, `document.rfc3161`,
-`delegation.grant`, `delegation.revoke`, `lifeevent.birth`, `totp.enroll`,
+`delegation.grant`, `delegation.revoke`, `lifeevent.birth`, `lifeevent.marriage`,
+`lifeevent.relocation`, `lifeevent.death`, `totp.enroll`,
 `notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `key.rotate`)
 require an `Authorization: Bearer <session>` header.
 
