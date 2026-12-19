@@ -221,6 +221,43 @@ impl Transfer {
     }
 }
 
+/// Compute a party's balance from `ledger.credit` / `ledger.debit` events.
+pub fn balance(events: &[SignedEvent], party: &IdentityId, currency: &str) -> i64 {
+    let net = |kind: &str| -> i64 {
+        events
+            .iter()
+            .filter(|event| event.body.kind == kind)
+            .filter(|event| {
+                event
+                    .body
+                    .payload
+                    .get("party_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|raw| IdentityId::parse(raw).ok())
+                    == Some(party.clone())
+            })
+            .filter(|event| {
+                event
+                    .body
+                    .payload
+                    .get("currency")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("EUR")
+                    == currency
+            })
+            .map(|event| {
+                event
+                    .body
+                    .payload
+                    .get("amount")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0)
+            })
+            .sum::<i64>()
+    };
+    net("ledger.credit") - net("ledger.debit")
+}
+
 /// A payment authorization request passed to a [`PaymentProvider`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentRequest {

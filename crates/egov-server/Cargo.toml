@@ -17,6 +17,7 @@ egov-core = { path = "../egov-core" }
 hex.workspace = true
 hmac = "0.12"
 maud.workspace = true
+qrcode = { version = "0.15.0", features = ["svg"] }
 rand_core = { workspace = true, features = ["getrandom"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde.workspace = true

@@ -2194,6 +2194,16 @@ async fn payment_transfer_p2p() {
             .await
             .unwrap();
     }
+    let credit = RequestEnvelope::new(
+        actor(),
+        "payment.credit",
+        serde_json::json!({ "to_id": IdentityId::derive("LU-1990-0001"), "amount": 1000, "currency": "EUR" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &credit, &token))
+        .await
+        .unwrap();
     let transfer = RequestEnvelope::new(
         actor(),
         "payment.transfer",
@@ -2461,6 +2471,16 @@ async fn payment_split_multi_party() {
             .await
             .unwrap();
     }
+    let credit = RequestEnvelope::new(
+        actor(),
+        "payment.credit",
+        serde_json::json!({ "to_id": IdentityId::derive("LU-1990-0001"), "amount": 1000, "currency": "EUR" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &credit, &token))
+        .await
+        .unwrap();
     let split = RequestEnvelope::new(
         actor(),
         "payment.split",
@@ -2493,4 +2513,123 @@ async fn payment_split_multi_party() {
         .unwrap();
     let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
     assert_eq!(envelope.payload["transfers"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn payment_credit_and_balance() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Alice" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+
+    let credit = RequestEnvelope::new(
+        actor(),
+        "payment.credit",
+        serde_json::json!({ "to_id": IdentityId::derive("LU-1990-0001"), "amount": 500, "currency": "EUR" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &credit, &token))
+        .await
+        .unwrap();
+
+    let balance_req = RequestEnvelope::new(
+        actor(),
+        "ledger.balance",
+        serde_json::json!({ "party_id": IdentityId::derive("LU-1990-0001"), "currency": "EUR" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &balance_req))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["balance"], 500);
+}
+
+#[tokio::test]
+async fn payment_transfer_insufficient_funds() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    for (key, name) in [("LU-1990-0001", "Alice"), ("LU-1990-0002", "Bob")] {
+        let register = RequestEnvelope::new(
+            actor(),
+            "identity.register",
+            serde_json::json!({ "registry_key": key, "display_name": name }),
+        );
+        let _ = app
+            .clone()
+            .oneshot(post_json_auth("/api/requests", &register, &token))
+            .await
+            .unwrap();
+    }
+    let transfer = RequestEnvelope::new(
+        actor(),
+        "payment.transfer",
+        serde_json::json!({ "from_id": IdentityId::derive("LU-1990-0001"), "to_id": IdentityId::derive("LU-1990-0002"), "amount": 500, "currency": "EUR" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &transfer, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+}
+
+#[tokio::test]
+async fn document_qr_and_wallet_qr() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+
+    let sign = RequestEnvelope::new(
+        actor(),
+        "document.sign",
+        serde_json::json!({ "subject_id": IdentityId::derive("LU-1990-0001"), "content": "hello" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &sign, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let document_id = envelope.payload["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let qr = RequestEnvelope::new(
+        actor(),
+        "document.qr",
+        serde_json::json!({ "document_id": document_id }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &qr))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let qr_svg = envelope.payload["qr"].as_str().unwrap();
+    assert!(qr_svg.contains("<svg"), "QR should be an SVG: {qr_svg}");
 }

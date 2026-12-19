@@ -25,7 +25,7 @@ use egov_core::identity::{
 use egov_core::notify::{Channel, Notification, Notifier};
 use egov_core::otp;
 use egov_core::payment::{
-    Payment, PaymentProvider, PaymentRequest, PaymentStatus, Transfer,
+    Payment, PaymentProvider, PaymentRequest, PaymentStatus, Transfer, balance,
     build_sepa_credit_transfer_xml,
 };
 use egov_core::service::Service;
@@ -2228,7 +2228,20 @@ impl App {
                     .and_then(Value::as_str)
                     .unwrap_or("EUR")
                     .to_string();
+                if balance(self.log.events(), &from, &currency) < amount {
+                    return ResponseEnvelope::rejected(request, "insufficient balance");
+                }
                 let transfer_id = Uuid::new_v4();
+                self.append_event(
+                    "ledger.debit",
+                    request.actor.clone(),
+                    json!({ "party_id": from, "amount": amount, "currency": currency }),
+                );
+                self.append_event(
+                    "ledger.credit",
+                    request.actor.clone(),
+                    json!({ "party_id": to, "amount": amount, "currency": currency }),
+                );
                 self.append_event(
                     "transfer.executed",
                     request.actor.clone(),
@@ -2352,6 +2365,21 @@ impl App {
                     .and_then(Value::as_str)
                     .unwrap_or("EUR")
                     .to_string();
+                let total: i64 = recipients
+                    .iter()
+                    .map(|r| r.get("amount").and_then(Value::as_i64).unwrap_or(0))
+                    .sum();
+                if total <= 0 {
+                    return ResponseEnvelope::rejected(request, "total must be positive");
+                }
+                if balance(self.log.events(), &from, &currency) < total {
+                    return ResponseEnvelope::rejected(request, "insufficient balance");
+                }
+                self.append_event(
+                    "ledger.debit",
+                    request.actor.clone(),
+                    json!({ "party_id": from, "amount": total, "currency": currency }),
+                );
                 let mut transfer_ids = Vec::new();
                 for recipient in recipients {
                     let Some(to_raw) = recipient.get("to_id").and_then(Value::as_str) else {
@@ -2373,6 +2401,11 @@ impl App {
                     }
                     let transfer_id = Uuid::new_v4();
                     self.append_event(
+                        "ledger.credit",
+                        request.actor.clone(),
+                        json!({ "party_id": to, "amount": amount, "currency": currency }),
+                    );
+                    self.append_event(
                         "transfer.executed",
                         request.actor.clone(),
                         json!({ "transfer_id": transfer_id, "from_id": from, "to_id": to, "amount": amount, "currency": currency }),
@@ -2383,6 +2416,132 @@ impl App {
                     request,
                     json!({ "transfer_ids": transfer_ids, "status": "executed" }),
                 )
+            }
+            "payment.credit" => {
+                let Some(to_raw) = request.payload.get("to_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.to_id is required");
+                };
+                let to = match IdentityId::parse(to_raw) {
+                    Ok(to) => to,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&to).is_none() {
+                    return ResponseEnvelope::not_found(request, format!("unknown party {to}"));
+                }
+                let amount = request
+                    .payload
+                    .get("amount")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if amount <= 0 {
+                    return ResponseEnvelope::rejected(request, "amount must be positive");
+                }
+                let currency = request
+                    .payload
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EUR")
+                    .to_string();
+                self.append_event(
+                    "ledger.credit",
+                    request.actor.clone(),
+                    json!({ "party_id": to, "amount": amount, "currency": currency }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "credited": true, "party": to, "balance": balance(self.log.events(), &to, &currency) }),
+                )
+            }
+            "ledger.balance" => {
+                let Some(party_raw) = request.payload.get("party_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.party_id is required");
+                };
+                let party = match IdentityId::parse(party_raw) {
+                    Ok(party) => party,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let currency = request
+                    .payload
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EUR");
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "party": party, "currency": currency, "balance": balance(self.log.events(), &party, currency) }),
+                )
+            }
+            "document.qr" => {
+                use base64::Engine as _;
+                use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+                let Some(id_raw) = request.payload.get("document_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.document_id is required");
+                };
+                let document_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid document_id"),
+                };
+                let Some(document) = SignedDocument::project(self.log.events())
+                    .into_iter()
+                    .find(|d| d.document_id == document_id)
+                else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown document {document_id}"),
+                    );
+                };
+                let payload = URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&json!({
+                        "document_id": document_id,
+                        "hash": document.hash,
+                        "signed_at": document.signed_at,
+                    }))
+                    .expect("serializable"),
+                );
+                let qr = qrcode::QrCode::new(payload.as_bytes())
+                    .map(|code| code.render::<qrcode::render::svg::Color>().build())
+                    .unwrap_or_default();
+                ResponseEnvelope::ok(request, json!({ "qr": qr, "payload": payload }))
+            }
+            "wallet.qr" => {
+                use base64::Engine as _;
+                use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let Some(credential_id) =
+                    request.payload.get("credential_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.credential_id is required",
+                    );
+                };
+                let revoked = self.revoked_credential_ids();
+                let Some(credential) = self.issued_credentials().into_iter().find(|c| {
+                    c.credential.subject == subject
+                        && c.credential.id == credential_id
+                        && !revoked.contains(&c.credential.id)
+                }) else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("credential {credential_id} not found or revoked"),
+                    );
+                };
+                let payload =
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&credential).expect("serializable"));
+                let qr = qrcode::QrCode::new(payload.as_bytes())
+                    .map(|code| code.render::<qrcode::render::svg::Color>().build())
+                    .unwrap_or_default();
+                ResponseEnvelope::ok(request, json!({ "qr": qr, "payload": payload }))
             }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
@@ -2631,6 +2790,7 @@ fn is_sensitive(action: &str) -> bool {
             | "payment.refund"
             | "payment.transfer"
             | "payment.split"
+            | "payment.credit"
             | "key.rotate"
     )
 }
