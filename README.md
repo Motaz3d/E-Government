@@ -82,12 +82,12 @@ API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identi
 `consent.grant`, `consent.revoke`, `consent.get`, `consent.list`, `consent.check`,
 `wallet.list`, `wallet.disclose`, `wallet.verify`,
 `service.register`, `service.list`, `service.get`, `service.discover`,
-`document.sign`, `document.sign_self`, `document.verify`, `document.timestamp`, `document.verify_timestamp`, `document.rfc3161`, `document.qr`,
-`wallet.qr`, `data.exchange`, `data.verify`, `key.enroll`, `key.revoke`, `key.rotate_citizen`, `delegation.grant`, `delegation.revoke`, `delegation.list`, `delegation.check`,
+`document.sign`, `document.sign_self`, `document.verify`, `document.timestamp`, `document.verify_timestamp`, `document.rfc3161`, `document.qr`, `document.verify_qr`,
+`wallet.qr`, `wallet.verify_qr`, `data.exchange`, `data.verify`, `key.enroll`, `key.revoke`, `key.rotate_citizen`, `delegation.grant`, `delegation.revoke`, `delegation.list`, `delegation.check`,
 `lifeevent.birth`, `lifeevent.marriage`, `lifeevent.relocation`, `lifeevent.death`,
 `lifeevent.retirement`, `lifeevent.tax_year`,
 `totp.enroll`, `totp.verify`, `notification.send`, `payment.initiate`, `payment.settle`,
-`payment.refund`, `payment.transfer`, `payment.split`, `payment.credit`, `transfer.list`, `ledger.balance`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`.
+`payment.refund`, `payment.transfer`, `payment.split`, `payment.credit`, `payment.reserve`, `payment.commit`, `payment.release`, `transfer.list`, `ledger.balance`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
 `certificate.revoke`, `application.submit`, `application.transition`, `consent.grant`,
@@ -95,7 +95,7 @@ Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
 `document.rfc3161`, `key.enroll`, `key.revoke`, `key.rotate_citizen`,
 `delegation.grant`, `delegation.revoke`, `lifeevent.birth`, `lifeevent.marriage`,
 `lifeevent.relocation`, `lifeevent.death`, `lifeevent.retirement`, `lifeevent.tax_year`, `totp.enroll`,
-`notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `payment.transfer`, `payment.split`, `payment.credit`, `key.rotate`)
+`notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `payment.transfer`, `payment.split`, `payment.credit`, `payment.reserve`, `payment.commit`, `payment.release`, `key.rotate`)
 require an `Authorization: Bearer <session>` header.
 
 Web UI: `/applications` has a submit form and per-row workflow buttons (uses the session

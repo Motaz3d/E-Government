@@ -25,7 +25,7 @@ use egov_core::identity::{
 use egov_core::notify::{Channel, Notification, Notifier};
 use egov_core::otp;
 use egov_core::payment::{
-    Payment, PaymentProvider, PaymentRequest, PaymentStatus, Transfer, balance,
+    Payment, PaymentProvider, PaymentRequest, PaymentStatus, Transfer, available_balance, balance,
     build_sepa_credit_transfer_xml,
 };
 use egov_core::service::Service;
@@ -2468,7 +2468,13 @@ impl App {
                     .unwrap_or("EUR");
                 ResponseEnvelope::ok(
                     request,
-                    json!({ "party": party, "currency": currency, "balance": balance(self.log.events(), &party, currency) }),
+                    json!({
+                        "party": party,
+                        "currency": currency,
+                        "balance": balance(self.log.events(), &party, currency),
+                        "reserved": egov_core::payment::reserved_amount(self.log.events(), &party, currency),
+                        "available": available_balance(self.log.events(), &party, currency),
+                    }),
                 )
             }
             "document.qr" => {
@@ -2542,6 +2548,196 @@ impl App {
                     .map(|code| code.render::<qrcode::render::svg::Color>().build())
                     .unwrap_or_default();
                 ResponseEnvelope::ok(request, json!({ "qr": qr, "payload": payload }))
+            }
+            "payment.reserve" => {
+                let Some(party_raw) = request.payload.get("party_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.party_id is required");
+                };
+                let party = match IdentityId::parse(party_raw) {
+                    Ok(party) => party,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&party).is_none() {
+                    return ResponseEnvelope::not_found(request, format!("unknown party {party}"));
+                }
+                let amount = request
+                    .payload
+                    .get("amount")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if amount <= 0 {
+                    return ResponseEnvelope::rejected(request, "amount must be positive");
+                }
+                let currency = request
+                    .payload
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EUR")
+                    .to_string();
+                if available_balance(self.log.events(), &party, &currency) < amount {
+                    return ResponseEnvelope::rejected(request, "insufficient available balance");
+                }
+                let reservation_id = Uuid::new_v4();
+                self.append_event(
+                    "ledger.reserve",
+                    request.actor.clone(),
+                    json!({ "reservation_id": reservation_id, "party_id": party, "amount": amount, "currency": currency }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "reservation_id": reservation_id, "status": "reserved" }),
+                )
+            }
+            "payment.commit" => {
+                let Some(id_raw) = request
+                    .payload
+                    .get("reservation_id")
+                    .and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.reservation_id is required",
+                    );
+                };
+                let reservation_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid reservation_id"),
+                };
+                let Some(to_raw) = request.payload.get("to_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.to_id is required");
+                };
+                let to = match IdentityId::parse(to_raw) {
+                    Ok(to) => to,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let Some(reservation) = egov_core::payment::reservations(self.log.events())
+                    .into_iter()
+                    .find(|r| r.id == reservation_id)
+                else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown reservation {reservation_id}"),
+                    );
+                };
+                if reservation.status != egov_core::payment::ReservationStatus::Reserved {
+                    return ResponseEnvelope::rejected(request, "reservation not active");
+                }
+                self.append_event(
+                    "ledger.commit",
+                    request.actor.clone(),
+                    json!({ "reservation_id": reservation_id }),
+                );
+                self.append_event(
+                    "ledger.debit",
+                    request.actor.clone(),
+                    json!({ "party_id": reservation.party, "amount": reservation.amount, "currency": reservation.currency }),
+                );
+                self.append_event(
+                    "ledger.credit",
+                    request.actor.clone(),
+                    json!({ "party_id": to, "amount": reservation.amount, "currency": reservation.currency }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "committed": true, "reservation_id": reservation_id }),
+                )
+            }
+            "payment.release" => {
+                let Some(id_raw) = request
+                    .payload
+                    .get("reservation_id")
+                    .and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.reservation_id is required",
+                    );
+                };
+                let reservation_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid reservation_id"),
+                };
+                let Some(reservation) = egov_core::payment::reservations(self.log.events())
+                    .into_iter()
+                    .find(|r| r.id == reservation_id)
+                else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown reservation {reservation_id}"),
+                    );
+                };
+                if reservation.status != egov_core::payment::ReservationStatus::Reserved {
+                    return ResponseEnvelope::rejected(request, "reservation not active");
+                }
+                self.append_event(
+                    "ledger.release",
+                    request.actor.clone(),
+                    json!({ "reservation_id": reservation_id }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "released": true, "reservation_id": reservation_id }),
+                )
+            }
+            "document.verify_qr" => {
+                use base64::Engine as _;
+                use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+                let Some(payload) = request.payload.get("payload").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.payload is required");
+                };
+                let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload) else {
+                    return ResponseEnvelope::rejected(request, "invalid payload");
+                };
+                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                    return ResponseEnvelope::rejected(request, "invalid payload");
+                };
+                let Some(document_id) = value
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| Uuid::parse_str(raw).ok())
+                else {
+                    return ResponseEnvelope::rejected(request, "invalid payload");
+                };
+                let hash = value.get("hash").and_then(Value::as_str);
+                let Some(document) = SignedDocument::project(self.log.events())
+                    .into_iter()
+                    .find(|d| d.document_id == document_id)
+                else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown document {document_id}"),
+                    );
+                };
+                let verified = hash == Some(document.hash.as_str()) && self.log.verify().is_ok();
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "verified": verified, "document_id": document_id }),
+                )
+            }
+            "wallet.verify_qr" => {
+                use base64::Engine as _;
+                use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+                let Some(payload) = request.payload.get("payload").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.payload is required");
+                };
+                let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload) else {
+                    return ResponseEnvelope::rejected(request, "invalid payload");
+                };
+                let Ok(credential) = serde_json::from_slice::<SignedCredential>(&bytes) else {
+                    return ResponseEnvelope::rejected(request, "invalid payload");
+                };
+                let revoked = self.revoked_credential_ids();
+                let signature_valid = self
+                    .issuance_keys
+                    .iter()
+                    .any(|key| credential.verify(&key.verifying_key()));
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "verified": signature_valid && !revoked.contains(&credential.credential.id) }),
+                )
             }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
@@ -2660,6 +2856,32 @@ impl App {
     /// Project all payments from the event log.
     pub fn payments(&self) -> Vec<Payment> {
         Payment::project(self.log.events())
+    }
+
+    /// Ledger balances (in EUR) for every party that has ledger activity.
+    pub fn balances(&self) -> Vec<(IdentityId, i64)> {
+        let mut parties: Vec<IdentityId> = self
+            .log
+            .events()
+            .iter()
+            .filter_map(|event| {
+                event
+                    .body
+                    .payload
+                    .get("party_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| IdentityId::parse(raw).ok())
+            })
+            .collect();
+        parties.sort();
+        parties.dedup();
+        parties
+            .into_iter()
+            .map(|party| {
+                let amount = balance(self.log.events(), &party, "EUR");
+                (party, amount)
+            })
+            .collect()
     }
 
     /// Project all consents from the event log.
@@ -2791,6 +3013,9 @@ fn is_sensitive(action: &str) -> bool {
             | "payment.transfer"
             | "payment.split"
             | "payment.credit"
+            | "payment.reserve"
+            | "payment.commit"
+            | "payment.release"
             | "key.rotate"
     )
 }
@@ -2918,8 +3143,8 @@ async fn applications_page(State(state): State<AppState>) -> Html<String> {
 }
 
 async fn payments_page(State(state): State<AppState>) -> Html<String> {
-    let payments = state.with(|app| app.payments());
-    page(templates::payments(&payments))
+    let (payments, balances) = state.with(|app| (app.payments(), app.balances()));
+    page(templates::payments(&payments, &balances))
 }
 
 async fn payments_export(State(state): State<AppState>) -> Response {

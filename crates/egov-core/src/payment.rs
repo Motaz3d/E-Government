@@ -258,6 +258,99 @@ pub fn balance(events: &[SignedEvent], party: &IdentityId, currency: &str) -> i6
     net("ledger.credit") - net("ledger.debit")
 }
 
+/// A two-phase amount reservation (reserve → commit/release).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReservationStatus {
+    Reserved,
+    Committed,
+    Released,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Reservation {
+    pub id: Uuid,
+    pub party: IdentityId,
+    pub amount: i64,
+    pub currency: String,
+    pub status: ReservationStatus,
+}
+
+/// Project reservations from `ledger.reserve` / `ledger.commit` / `ledger.release`.
+pub fn reservations(events: &[SignedEvent]) -> Vec<Reservation> {
+    let mut out: Vec<Reservation> = Vec::new();
+    for event in events {
+        let payload = &event.body.payload;
+        let id = || {
+            payload
+                .get("reservation_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw).ok())
+        };
+        let party = || {
+            payload
+                .get("party_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|raw| IdentityId::parse(raw).ok())
+        };
+        match event.body.kind.as_str() {
+            "ledger.reserve" => {
+                let (Some(id), Some(party), Some(amount)) = (
+                    id(),
+                    party(),
+                    payload.get("amount").and_then(serde_json::Value::as_i64),
+                ) else {
+                    continue;
+                };
+                let currency = payload
+                    .get("currency")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("EUR")
+                    .to_string();
+                out.push(Reservation {
+                    id,
+                    party,
+                    amount,
+                    currency,
+                    status: ReservationStatus::Reserved,
+                });
+            }
+            "ledger.commit" => {
+                if let Some(id) = id()
+                    && let Some(r) = out.iter_mut().find(|r| r.id == id)
+                {
+                    r.status = ReservationStatus::Committed;
+                }
+            }
+            "ledger.release" => {
+                if let Some(id) = id()
+                    && let Some(r) = out.iter_mut().find(|r| r.id == id)
+                {
+                    r.status = ReservationStatus::Released;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Amount currently locked in active (Reserved) reservations.
+pub fn reserved_amount(events: &[SignedEvent], party: &IdentityId, currency: &str) -> i64 {
+    reservations(events)
+        .iter()
+        .filter(|r| {
+            r.party == *party && r.currency == currency && r.status == ReservationStatus::Reserved
+        })
+        .map(|r| r.amount)
+        .sum()
+}
+
+/// Spendable balance = credited - debited - currently reserved.
+pub fn available_balance(events: &[SignedEvent], party: &IdentityId, currency: &str) -> i64 {
+    balance(events, party, currency) - reserved_amount(events, party, currency)
+}
+
 /// A payment authorization request passed to a [`PaymentProvider`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentRequest {

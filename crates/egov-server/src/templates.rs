@@ -396,12 +396,26 @@ pub fn applications(applications: &[Application]) -> Markup {
     )
 }
 
-pub fn payments(payments: &[Payment]) -> Markup {
+pub fn payments(payments: &[Payment], balances: &[(IdentityId, i64)]) -> Markup {
     layout(
         "Payments",
         html! {
             h1 { "Payments" }
             p.lead { "Payment state is projected from the signed event log." }
+            @if !balances.is_empty() {
+                h2 { "Balances" }
+                table {
+                    thead { tr { th { "Party" } th { "Balance (EUR)" } } }
+                    tbody {
+                        @for (party, amount) in balances {
+                            tr {
+                                td.mono { (party) }
+                                td { (amount) }
+                            }
+                        }
+                    }
+                }
+            }
             @if payments.is_empty() {
                 p.empty { "No payments yet." }
             } @else {
