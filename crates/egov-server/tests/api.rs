@@ -2275,3 +2275,222 @@ async fn data_verify_response() {
     let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
     assert_eq!(envelope.payload["verified"], true);
 }
+
+#[tokio::test]
+async fn data_exchange_signed_request() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    for (key, name) in [("LU-1990-0001", "Citizen"), ("LU-agency-1", "Agency")] {
+        let register = RequestEnvelope::new(
+            actor(),
+            "identity.register",
+            serde_json::json!({ "registry_key": key, "display_name": name }),
+        );
+        let _ = app
+            .clone()
+            .oneshot(post_json_auth("/api/requests", &register, &token))
+            .await
+            .unwrap();
+    }
+    let subject = IdentityId::derive("LU-1990-0001");
+    let grantee = IdentityId::derive("LU-agency-1");
+
+    let consent = RequestEnvelope::new(
+        actor(),
+        "consent.grant",
+        serde_json::json!({ "subject_id": subject, "grantee_id": grantee, "scope": ["name"] }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &consent, &token))
+        .await
+        .unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[0x24u8; 32]);
+    let public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let enroll = RequestEnvelope::new(
+        actor(),
+        "key.enroll",
+        serde_json::json!({ "subject_id": grantee, "public_key_hex": public_key_hex }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &enroll, &token))
+        .await
+        .unwrap();
+
+    let scope = "name";
+    let message = format!("{subject}|{grantee}|{scope}");
+    let digest = Sha256::digest(message.as_bytes());
+    let signature_hex = hex::encode(signing_key.sign(&digest).to_bytes());
+
+    let exchange = RequestEnvelope::new(
+        actor(),
+        "data.exchange",
+        serde_json::json!({ "subject_id": subject, "grantee_id": grantee, "scope": scope, "signature_hex": signature_hex }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &exchange))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let bad = RequestEnvelope::new(
+        actor(),
+        "data.exchange",
+        serde_json::json!({ "subject_id": subject, "grantee_id": grantee, "scope": scope, "signature_hex": hex::encode([0u8; 64]) }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &bad))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+}
+
+#[tokio::test]
+async fn key_revoke_and_rotate() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+
+    let key1 = SigningKey::from_bytes(&[0x01u8; 32]);
+    let key2 = SigningKey::from_bytes(&[0x02u8; 32]);
+    let subject = IdentityId::derive("LU-1990-0001");
+
+    let enroll = RequestEnvelope::new(
+        actor(),
+        "key.enroll",
+        serde_json::json!({ "subject_id": subject, "public_key_hex": hex::encode(key1.verifying_key().to_bytes()) }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &enroll, &token))
+        .await
+        .unwrap();
+
+    let content = "doc";
+    let digest = Sha256::digest(content.as_bytes());
+
+    let sign1 = RequestEnvelope::new(
+        actor(),
+        "document.sign_self",
+        serde_json::json!({ "subject_id": subject, "content": content, "signature_hex": hex::encode(key1.sign(&digest).to_bytes()) }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &sign1, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let rotate = RequestEnvelope::new(
+        actor(),
+        "key.rotate_citizen",
+        serde_json::json!({ "subject_id": subject, "new_public_key_hex": hex::encode(key2.verifying_key().to_bytes()) }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &rotate, &token))
+        .await
+        .unwrap();
+
+    // key1 is now revoked → rejected
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &sign1, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+
+    // key2 signs → ok
+    let sign2 = RequestEnvelope::new(
+        actor(),
+        "document.sign_self",
+        serde_json::json!({ "subject_id": subject, "content": content, "signature_hex": hex::encode(key2.sign(&digest).to_bytes()) }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &sign2, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+}
+
+#[tokio::test]
+async fn payment_split_multi_party() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    for (key, name) in [
+        ("LU-1990-0001", "Alice"),
+        ("LU-1990-0002", "Bob"),
+        ("LU-1990-0003", "Carol"),
+    ] {
+        let register = RequestEnvelope::new(
+            actor(),
+            "identity.register",
+            serde_json::json!({ "registry_key": key, "display_name": name }),
+        );
+        let _ = app
+            .clone()
+            .oneshot(post_json_auth("/api/requests", &register, &token))
+            .await
+            .unwrap();
+    }
+    let split = RequestEnvelope::new(
+        actor(),
+        "payment.split",
+        serde_json::json!({
+            "from_id": IdentityId::derive("LU-1990-0001"),
+            "recipients": [
+                { "to_id": IdentityId::derive("LU-1990-0002"), "amount": 300 },
+                { "to_id": IdentityId::derive("LU-1990-0003"), "amount": 700 }
+            ],
+            "currency": "EUR"
+        }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &split, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(
+        envelope.payload["transfer_ids"].as_array().unwrap().len(),
+        2
+    );
+
+    let list = RequestEnvelope::new(actor(), "transfer.list", serde_json::json!({}));
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &list))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["transfers"].as_array().unwrap().len(), 2);
+}

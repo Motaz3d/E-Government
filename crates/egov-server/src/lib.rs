@@ -1566,6 +1566,7 @@ impl App {
                     Ok(grantee) => grantee,
                     Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
                 };
+                let mut signer = grantee.clone();
                 if let Some(delegate_raw) =
                     request.payload.get("delegate_id").and_then(Value::as_str)
                 {
@@ -1579,10 +1580,35 @@ impl App {
                             "no active delegation for data exchange",
                         );
                     }
+                    signer = delegate;
                 }
                 let Some(scope) = request.payload.get("scope").and_then(Value::as_str) else {
                     return ResponseEnvelope::rejected(request, "payload.scope is required");
                 };
+                if let Some(signature_hex) =
+                    request.payload.get("signature_hex").and_then(Value::as_str)
+                {
+                    use ed25519_dalek::Verifier;
+                    use sha2::{Digest, Sha256};
+
+                    let Some(key) = self.citizen_public_key(&signer) else {
+                        return ResponseEnvelope::rejected(
+                            request,
+                            "no enrolled key for requester",
+                        );
+                    };
+                    let Ok(sig_bytes) = hex::decode(signature_hex) else {
+                        return ResponseEnvelope::rejected(request, "invalid signature hex");
+                    };
+                    let Ok(signature) = ed25519_dalek::Signature::from_slice(&sig_bytes) else {
+                        return ResponseEnvelope::rejected(request, "invalid signature length");
+                    };
+                    let message = format!("{subject}|{grantee}|{scope}");
+                    let digest = Sha256::digest(message.as_bytes());
+                    if key.verify(&digest, &signature).is_err() {
+                        return ResponseEnvelope::rejected(request, "invalid request signature");
+                    }
+                }
                 let now = Utc::now();
                 let allowed = self.consents().iter().any(|c| {
                     c.subject == subject
@@ -2234,6 +2260,130 @@ impl App {
                     }
                 }
             }
+            "key.revoke" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let Some(public_key_hex) = request
+                    .payload
+                    .get("public_key_hex")
+                    .and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.public_key_hex is required",
+                    );
+                };
+                self.append_event(
+                    "key.revoked",
+                    request.actor.clone(),
+                    json!({ "subject_id": subject, "public_key_hex": public_key_hex }),
+                );
+                ResponseEnvelope::ok(request, json!({ "revoked": true, "subject": subject }))
+            }
+            "key.rotate_citizen" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let Some(new_public_key_hex) = request
+                    .payload
+                    .get("new_public_key_hex")
+                    .and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.new_public_key_hex is required",
+                    );
+                };
+                let valid = hex::decode(new_public_key_hex)
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .and_then(|bytes| VerifyingKey::from_bytes(&bytes).ok())
+                    .is_some();
+                if !valid {
+                    return ResponseEnvelope::rejected(request, "invalid Ed25519 public key");
+                }
+                if let Some(old_key) = self.citizen_public_key(&subject) {
+                    let old_hex = hex::encode(old_key.to_bytes());
+                    self.append_event(
+                        "key.revoked",
+                        request.actor.clone(),
+                        json!({ "subject_id": subject, "public_key_hex": old_hex }),
+                    );
+                }
+                self.append_event(
+                    "key.enrolled",
+                    request.actor.clone(),
+                    json!({ "subject_id": subject, "public_key_hex": new_public_key_hex }),
+                );
+                ResponseEnvelope::ok(request, json!({ "rotated": true, "subject": subject }))
+            }
+            "payment.split" => {
+                let Some(from_raw) = request.payload.get("from_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.from_id is required");
+                };
+                let from = match IdentityId::parse(from_raw) {
+                    Ok(from) => from,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&from).is_none() {
+                    return ResponseEnvelope::not_found(request, format!("unknown sender {from}"));
+                }
+                let Some(recipients) = request.payload.get("recipients").and_then(Value::as_array)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.recipients is required");
+                };
+                if recipients.is_empty() {
+                    return ResponseEnvelope::rejected(request, "recipients must not be empty");
+                }
+                let currency = request
+                    .payload
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EUR")
+                    .to_string();
+                let mut transfer_ids = Vec::new();
+                for recipient in recipients {
+                    let Some(to_raw) = recipient.get("to_id").and_then(Value::as_str) else {
+                        return ResponseEnvelope::rejected(request, "recipient.to_id is required");
+                    };
+                    let to = match IdentityId::parse(to_raw) {
+                        Ok(to) => to,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    };
+                    if self.identities.get(&to).is_none() {
+                        return ResponseEnvelope::not_found(
+                            request,
+                            format!("unknown recipient {to}"),
+                        );
+                    }
+                    let amount = recipient.get("amount").and_then(Value::as_i64).unwrap_or(0);
+                    if amount <= 0 {
+                        return ResponseEnvelope::rejected(request, "amount must be positive");
+                    }
+                    let transfer_id = Uuid::new_v4();
+                    self.append_event(
+                        "transfer.executed",
+                        request.actor.clone(),
+                        json!({ "transfer_id": transfer_id, "from_id": from, "to_id": to, "amount": amount, "currency": currency }),
+                    );
+                    transfer_ids.push(transfer_id);
+                }
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "transfer_ids": transfer_ids, "status": "executed" }),
+                )
+            }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
     }
@@ -2393,8 +2543,31 @@ impl App {
         })
     }
 
-    /// The citizen's enrolled Ed25519 public key (from `key.enrolled` events).
+    /// The citizen's current enrolled Ed25519 public key (latest non-revoked).
     pub fn citizen_public_key(&self, subject: &IdentityId) -> Option<VerifyingKey> {
+        let revoked: Vec<String> = self
+            .log
+            .events()
+            .iter()
+            .filter(|event| event.body.kind == "key.revoked")
+            .filter_map(|event| {
+                let s = event
+                    .body
+                    .payload
+                    .get("subject_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| IdentityId::parse(raw).ok())?;
+                if s != *subject {
+                    return None;
+                }
+                event
+                    .body
+                    .payload
+                    .get("public_key_hex")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
         self.log
             .events()
             .iter()
@@ -2414,6 +2587,9 @@ impl App {
                     .payload
                     .get("public_key_hex")
                     .and_then(Value::as_str)?;
+                if revoked.iter().any(|r| r == hex_str) {
+                    return None;
+                }
                 let bytes: [u8; 32] = hex::decode(hex_str).ok()?.try_into().ok()?;
                 VerifyingKey::from_bytes(&bytes).ok()
             })
@@ -2438,6 +2614,8 @@ fn is_sensitive(action: &str) -> bool {
             | "document.sign_self"
             | "document.rfc3161"
             | "key.enroll"
+            | "key.revoke"
+            | "key.rotate_citizen"
             | "delegation.grant"
             | "delegation.revoke"
             | "lifeevent.birth"
@@ -2452,6 +2630,7 @@ fn is_sensitive(action: &str) -> bool {
             | "payment.settle"
             | "payment.refund"
             | "payment.transfer"
+            | "payment.split"
             | "key.rotate"
     )
 }
