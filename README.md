@@ -77,21 +77,26 @@ API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identi
 `identity.link`, `event.list`, `event.get`, `event.verify`, `certificate.issue`,
 `certificate.list`, `certificate.verify`, `certificate.status_list`, `certificate.revoke`,
 `application.submit`, `application.transition`, `application.get`, `application.list`,
+`consent.grant`, `consent.revoke`, `consent.get`, `consent.list`, `consent.check`,
+`wallet.list`, `wallet.disclose`, `wallet.verify`,
 `totp.enroll`, `totp.verify`, `notification.send`, `payment.initiate`, `payment.settle`,
 `payment.refund`, `payment.get`, `payment.list`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
-`certificate.revoke`, `application.submit`, `application.transition`, `totp.enroll`,
+`certificate.revoke`, `application.submit`, `application.transition`, `consent.grant`,
+`consent.revoke`, `wallet.disclose`, `totp.enroll`,
 `notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `key.rotate`)
 require an `Authorization: Bearer <session>` header.
 
 Web UI: `/applications` has a submit form and per-row workflow buttons (uses the session
-token from `/auth`); `/certificates` shows each credential's status (active / revoked).
+token from `/auth`); `/certificates` shows each credential's status (active / revoked);
+`/wallet` lists a subject's credentials by DID.
 
 Modules: **civil registry** (identities), **certificates** (W3C Verifiable Credentials),
 **applications** (event-sourced administrative workflow: submitted → in_review → approved/rejected;
-approval auto-issues a `ServiceCertificate`), **payments** (PSP adapter — mock provider now,
-SEPA Instant / PSD2 next), **TOTP** (RFC 6238) and **notifications** (SMS/email/push channels).
+approval auto-issues a `ServiceCertificate`), **consent** (purpose/period-scoped data sharing),
+**wallet** (per-subject credentials + selective disclosure), **payments** (PSP adapter — mock provider now,
+SEPA Instant / PSD2 / Stripe next), **TOTP** (RFC 6238) and **notifications** (SMS/email/push channels).
 
 SBOM: CI generates CycloneDX JSON (`cargo cyclonedx`) and uploads it as an artifact.
 

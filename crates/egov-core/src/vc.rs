@@ -181,6 +181,54 @@ pub fn build_revocation_list(size: usize, revoked: &HashSet<usize>) -> String {
     URL_SAFE_NO_PAD.encode(encode_status_list(size, revoked))
 }
 
+/// A selective-disclosure attestation: the platform re-attests a subset of a
+/// credential's claims (Diia / DigiLocker "share one field" pattern).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Disclosure {
+    pub subject: IdentityId,
+    pub credential_id: String,
+    pub claims: Value,
+    pub issued_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedDisclosure {
+    #[serde(flatten)]
+    pub disclosure: Disclosure,
+    pub proof: Proof,
+}
+
+impl SignedDisclosure {
+    pub fn issue(disclosure: Disclosure, signing_key: &SigningKey) -> Self {
+        let digest = Sha256::digest(
+            serde_json::to_vec(&disclosure).expect("disclosure is always serializable"),
+        );
+        let signature = signing_key.sign(&digest);
+        Self {
+            disclosure,
+            proof: Proof {
+                proof_type: "Ed25519Signature2020".to_string(),
+                created: Utc::now(),
+                verification_method: format!("{ISSUER_DID}#key-1"),
+                proof_value: hex::encode(signature.to_bytes()),
+            },
+        }
+    }
+
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> bool {
+        let digest = Sha256::digest(
+            serde_json::to_vec(&self.disclosure).expect("disclosure is always serializable"),
+        );
+        let Ok(bytes) = hex::decode(&self.proof.proof_value) else {
+            return false;
+        };
+        let Ok(signature) = Signature::from_slice(&bytes) else {
+            return false;
+        };
+        verifying_key.verify(&digest, &signature).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

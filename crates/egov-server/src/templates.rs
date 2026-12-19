@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use egov_core::application::Application;
 use egov_core::event_log::SignedEvent;
-use egov_core::identity::Identity;
+use egov_core::identity::{Identity, IdentityId};
 use egov_core::payment::Payment;
 use egov_core::vc::SignedCredential;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
@@ -247,6 +247,7 @@ fn layout(title: &str, content: Markup) -> Markup {
                         a href="/identities" { "Identities" }
                         a href="/applications" { "Applications" }
                         a href="/payments" { "Payments" }
+                        a href="/wallet" { "Wallet" }
                         a href="/events" { "Event log" }
                         a href="/certificates" { "Certificates" }
                         a href="/auth" { "Auth" }
@@ -417,6 +418,41 @@ pub fn payments(payments: &[Payment]) -> Markup {
                                 td.mono { (payment.reference.as_deref().unwrap_or("—")) }
                                 td.mono { (payment.provider_ref.as_deref().unwrap_or("—")) }
                                 td.mono { (payment.id) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+pub fn wallet(subject: Option<&IdentityId>, credentials: &[SignedCredential]) -> Markup {
+    layout(
+        "Wallet",
+        html! {
+            h1 { "Document wallet" }
+            p.lead { "A citizen's issued Verifiable Credentials, viewed by subject." }
+            form.inline method="get" action="/wallet" {
+                label { "Subject DID" input type="text" name="subject" placeholder="did:egov:..."; }
+                button type="submit" { "Show wallet" }
+            }
+            @if let Some(subject) = subject {
+                h2 { "Credentials for " code { (subject) } }
+                @if credentials.is_empty() {
+                    p.empty { "No credentials for this subject." }
+                } @else {
+                    table {
+                        thead {
+                            tr { th { "Type" } th { "Issued" } th { "Credential id" } }
+                        }
+                        tbody {
+                            @for credential in credentials {
+                                tr {
+                                    td { (credential.credential.types.get(1).cloned().unwrap_or_default()) }
+                                    td { (credential.credential.issuance_date.format("%Y-%m-%d %H:%M UTC")) }
+                                    td.mono { (credential.credential.id) }
+                                }
                             }
                         }
                     }

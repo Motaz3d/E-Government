@@ -6,6 +6,7 @@
 //! - [`event_log`]: every state change is a signed, hash-chained, append-only event.
 
 pub mod application;
+pub mod consent;
 pub mod envelope;
 pub mod event_log;
 pub mod iban;

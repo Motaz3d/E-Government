@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -13,6 +13,7 @@ use axum::{Form, Json, Router};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use egov_core::application::{Application, ApplicationStatus};
+use egov_core::consent::Consent;
 use egov_core::envelope::{RequestEnvelope, ResponseEnvelope};
 use egov_core::event_log::{EventLog, LogError};
 use egov_core::identity::{
@@ -24,8 +25,8 @@ use egov_core::payment::{
     Payment, PaymentProvider, PaymentRequest, PaymentStatus, build_sepa_credit_transfer_xml,
 };
 use egov_core::vc::{
-    Credential, ISSUER_DID, SignedCredential, SignedStatusList, StatusList2021,
-    build_revocation_list,
+    Credential, Disclosure, ISSUER_DID, SignedCredential, SignedDisclosure, SignedStatusList,
+    StatusList2021, build_revocation_list,
 };
 use maud::Markup;
 use serde::Deserialize;
@@ -717,6 +718,274 @@ impl App {
             "application.list" => {
                 ResponseEnvelope::ok(request, json!({ "applications": self.applications() }))
             }
+            "consent.grant" => {
+                let subject = if let Some(raw) =
+                    request.payload.get("subject_id").and_then(Value::as_str)
+                {
+                    match IdentityId::parse(raw) {
+                        Ok(subject) => subject,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    }
+                } else if let Some(key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                {
+                    IdentityId::derive(key)
+                } else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.subject_id or payload.registry_key is required",
+                    );
+                };
+                let Some(grantee_raw) = request.payload.get("grantee_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.grantee_id is required");
+                };
+                let grantee = match IdentityId::parse(grantee_raw) {
+                    Ok(grantee) => grantee,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&subject).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown subject {subject}"),
+                    );
+                }
+                if self.identities.get(&grantee).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown grantee {grantee}"),
+                    );
+                }
+                let scope: Vec<String> = request
+                    .payload
+                    .get("scope")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if scope.is_empty() {
+                    return ResponseEnvelope::rejected(request, "payload.scope is required");
+                }
+                let purpose = request
+                    .payload
+                    .get("purpose")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let valid_until = request
+                    .payload
+                    .get("valid_until")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|| Utc::now() + chrono::Duration::days(30));
+                let consent_id = Uuid::new_v4();
+                self.append_event(
+                    "consent.granted",
+                    request.actor.clone(),
+                    json!({
+                        "consent_id": consent_id,
+                        "subject_id": subject,
+                        "grantee_id": grantee,
+                        "scope": scope,
+                        "purpose": purpose,
+                        "valid_until": valid_until.to_rfc3339(),
+                    }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "consent_id": consent_id, "status": "active" }),
+                )
+            }
+            "consent.revoke" => {
+                let Some(id_raw) = request.payload.get("consent_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.consent_id is required");
+                };
+                let consent_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid consent_id"),
+                };
+                if !self.consents().iter().any(|c| c.id == consent_id) {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown consent {consent_id}"),
+                    );
+                }
+                self.append_event(
+                    "consent.revoked",
+                    request.actor.clone(),
+                    json!({ "consent_id": consent_id }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "revoked": true, "consent_id": consent_id }),
+                )
+            }
+            "consent.get" => {
+                let Some(id_raw) = request.payload.get("consent_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.consent_id is required");
+                };
+                let consent_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid consent_id"),
+                };
+                match self.consents().into_iter().find(|c| c.id == consent_id) {
+                    Some(consent) => ResponseEnvelope::ok(request, json!({ "consent": consent })),
+                    None => ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown consent {consent_id}"),
+                    ),
+                }
+            }
+            "consent.list" => {
+                let subject = request
+                    .payload
+                    .get("subject_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| IdentityId::parse(raw).ok());
+                let consents = match subject {
+                    Some(subject) => self
+                        .consents()
+                        .into_iter()
+                        .filter(|c| c.subject == subject)
+                        .collect(),
+                    None => self.consents(),
+                };
+                ResponseEnvelope::ok(request, json!({ "consents": consents }))
+            }
+            "consent.check" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let Some(grantee_raw) = request.payload.get("grantee_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.grantee_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let grantee = match IdentityId::parse(grantee_raw) {
+                    Ok(grantee) => grantee,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let scope = request
+                    .payload
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*");
+                let now = Utc::now();
+                let allowed = self.consents().iter().any(|c| {
+                    c.subject == subject
+                        && c.grantee == grantee
+                        && c.is_active(now)
+                        && c.covers(scope)
+                });
+                ResponseEnvelope::ok(request, json!({ "allowed": allowed }))
+            }
+            "wallet.list" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "credentials": self.credentials_for(&subject) }),
+                )
+            }
+            "wallet.disclose" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let Some(credential_id) =
+                    request.payload.get("credential_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.credential_id is required",
+                    );
+                };
+                let fields: Vec<String> = request
+                    .payload
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if fields.is_empty() {
+                    return ResponseEnvelope::rejected(request, "payload.fields is required");
+                }
+                let revoked = self.revoked_credential_ids();
+                let Some(credential) = self.issued_credentials().into_iter().find(|c| {
+                    c.credential.subject == subject
+                        && c.credential.id == credential_id
+                        && !revoked.contains(&c.credential.id)
+                }) else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("credential {credential_id} not found or revoked"),
+                    );
+                };
+                let mut claims = serde_json::Map::new();
+                for field in &fields {
+                    if let Some(value) = credential.credential.claims.get(field) {
+                        claims.insert(field.clone(), value.clone());
+                    }
+                }
+                let disclosure = Disclosure {
+                    subject: subject.clone(),
+                    credential_id: credential_id.to_string(),
+                    claims: Value::Object(claims),
+                    issued_at: Utc::now(),
+                };
+                let signed = SignedDisclosure::issue(
+                    disclosure,
+                    self.issuance_keys
+                        .last()
+                        .expect("at least one issuance key"),
+                );
+                self.append_event(
+                    "credential.disclosed",
+                    request.actor.clone(),
+                    json!({ "subject": subject, "credential_id": credential_id, "fields": fields }),
+                );
+                ResponseEnvelope::ok(request, json!({ "disclosure": signed }))
+            }
+            "wallet.verify" => {
+                let Some(value) = request.payload.get("disclosure") else {
+                    return ResponseEnvelope::rejected(request, "payload.disclosure is required");
+                };
+                match serde_json::from_value::<SignedDisclosure>(value.clone()) {
+                    Ok(signed) => {
+                        let verified = self
+                            .issuance_keys
+                            .iter()
+                            .any(|key| signed.verify(&key.verifying_key()));
+                        ResponseEnvelope::ok(request, json!({ "verified": verified }))
+                    }
+                    Err(err) => {
+                        ResponseEnvelope::rejected(request, format!("invalid disclosure: {err}"))
+                    }
+                }
+            }
             "totp.enroll" => {
                 let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
                 else {
@@ -1051,6 +1320,14 @@ impl App {
             .collect()
     }
 
+    /// Credentials issued to a given subject.
+    pub fn credentials_for(&self, subject: &IdentityId) -> Vec<SignedCredential> {
+        self.issued_credentials()
+            .into_iter()
+            .filter(|credential| credential.credential.subject == *subject)
+            .collect()
+    }
+
     /// Credential ids that have been revoked (from `certificate.revoked` events).
     pub fn revoked_credential_ids(&self) -> HashSet<String> {
         self.log
@@ -1109,6 +1386,11 @@ impl App {
     pub fn payments(&self) -> Vec<Payment> {
         Payment::project(self.log.events())
     }
+
+    /// Project all consents from the event log.
+    pub fn consents(&self) -> Vec<Consent> {
+        Consent::project(self.log.events(), Utc::now())
+    }
 }
 
 fn is_sensitive(action: &str) -> bool {
@@ -1120,6 +1402,9 @@ fn is_sensitive(action: &str) -> bool {
             | "certificate.revoke"
             | "application.submit"
             | "application.transition"
+            | "consent.grant"
+            | "consent.revoke"
+            | "wallet.disclose"
             | "totp.enroll"
             | "notification.send"
             | "payment.initiate"
@@ -1180,6 +1465,7 @@ pub fn router(state: AppState) -> Router {
         .route("/applications", get(applications_page))
         .route("/payments", get(payments_page))
         .route("/payments/webhook", post(webhook::webhook))
+        .route("/wallet", get(wallet_page))
         .route("/events", get(events_page))
         .route("/events/table", get(events_table_fragment))
         .route("/certificates", get(certificates_page))
@@ -1252,6 +1538,26 @@ async fn applications_page(State(state): State<AppState>) -> Html<String> {
 async fn payments_page(State(state): State<AppState>) -> Html<String> {
     let payments = state.with(|app| app.payments());
     page(templates::payments(&payments))
+}
+
+#[derive(Debug, Deserialize)]
+struct WalletQuery {
+    subject: Option<String>,
+}
+
+async fn wallet_page(
+    State(state): State<AppState>,
+    Query(query): Query<WalletQuery>,
+) -> Html<String> {
+    let subject = query
+        .subject
+        .as_deref()
+        .and_then(|raw| IdentityId::parse(raw).ok());
+    let credentials = match &subject {
+        Some(subject) => state.with(|app| app.credentials_for(subject)),
+        None => Vec::new(),
+    };
+    page(templates::wallet(subject.as_ref(), &credentials))
 }
 
 async fn events_page(State(state): State<AppState>) -> Html<String> {
