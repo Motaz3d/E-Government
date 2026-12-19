@@ -520,3 +520,51 @@ async fn session_survives_restart() {
         let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
     }
 }
+
+#[tokio::test]
+async fn identity_link_binds_operator_to_civil_identity() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+
+    let link = RequestEnvelope::new(
+        actor(),
+        "identity.link",
+        serde_json::json!({ "registry_key": "LU-1990-0001" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &link, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["linked"], true);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/auth/me")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(json["username"], "operator1");
+    assert_eq!(
+        json["linked_identity"],
+        IdentityId::derive("LU-1990-0001").to_string()
+    );
+}

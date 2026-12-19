@@ -104,6 +104,10 @@ impl Database {
                 kind TEXT NOT NULL,
                 state TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS identity_links (
+                operator TEXT PRIMARY KEY,
+                identity TEXT NOT NULL
+            );
             "#,
         )
     }
@@ -323,6 +327,29 @@ impl Database {
         self.conn
             .execute("DELETE FROM webauthn_state WHERE key = ?1", params![key])?;
         Ok(())
+    }
+
+    // --- operator ↔ civil identity links ---
+
+    pub fn save_link(&self, operator: &str, identity: &str) -> Result<(), AppError> {
+        self.conn.execute(
+            "INSERT INTO identity_links (operator, identity) VALUES (?1, ?2)
+             ON CONFLICT(operator) DO UPDATE SET identity = excluded.identity",
+            params![operator, identity],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_links(&self) -> Result<Vec<(String, String)>, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT operator, identity FROM identity_links")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut links = Vec::new();
+        for row in rows {
+            links.push(row?);
+        }
+        Ok(links)
     }
 }
 

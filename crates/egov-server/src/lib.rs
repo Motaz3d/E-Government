@@ -161,7 +161,7 @@ impl App {
         let authorized = !is_sensitive(&request.action)
             || session.is_some_and(|token| self.auth.session(token).is_some());
         let response = if authorized {
-            self.dispatch(request)
+            self.dispatch(request, session)
         } else {
             ResponseEnvelope::unauthorized(request)
         };
@@ -173,7 +173,7 @@ impl App {
         response
     }
 
-    fn dispatch(&mut self, request: &RequestEnvelope) -> ResponseEnvelope {
+    fn dispatch(&mut self, request: &RequestEnvelope, session: Option<&str>) -> ResponseEnvelope {
         match request.action.as_str() {
             "identity.register" => {
                 let Some(registry_key) =
@@ -209,6 +209,39 @@ impl App {
             "identity.list" => {
                 let identities = self.identities.list();
                 ResponseEnvelope::ok(request, json!({ "identities": identities }))
+            }
+            "identity.link" => {
+                let Some(token) = session else {
+                    return ResponseEnvelope::unauthorized(request);
+                };
+                let Some(username) = self.auth.session(token).map(str::to_string) else {
+                    return ResponseEnvelope::unauthorized(request);
+                };
+                let Some(registry_key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.registry_key is required");
+                };
+                let identity = IdentityId::derive(registry_key);
+                if self.identities.get(&identity).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown identity {identity}"),
+                    );
+                }
+                self.auth.link_identity(&username, identity.clone());
+                self.persist_operator(&username);
+                if let Some(db) = &self.events_db
+                    && let Err(err) = db.save_link(&username, identity.as_str())
+                {
+                    tracing::error!(%err, "failed to persist identity link");
+                }
+                self.append_event(
+                    "identity.linked",
+                    identity.clone(),
+                    json!({ "operator": username, "identity": identity }),
+                );
+                ResponseEnvelope::ok(request, json!({ "linked": true, "identity": identity }))
             }
             "event.list" => {
                 let events = self.log.events();
@@ -340,7 +373,7 @@ impl App {
 fn is_sensitive(action: &str) -> bool {
     matches!(
         action,
-        "identity.register" | "certificate.issue" | "key.rotate"
+        "identity.register" | "identity.link" | "certificate.issue" | "key.rotate"
     )
 }
 

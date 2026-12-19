@@ -2,13 +2,15 @@
 //!
 //! Operators register one or more passkeys and authenticate with them; a
 //! successful login yields a session token. Operators, passkeys, sessions, and
-//! in-flight challenge state are persisted in SQLite.
+//! in-flight challenge state are persisted in SQLite. An authenticated operator
+//! can also be linked to a civil identity (eIDAS-lite binding).
 
 use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use egov_core::identity::IdentityId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use webauthn_rs::prelude::*;
@@ -28,6 +30,8 @@ pub struct AuthState {
     pending_registrations: HashMap<String, PasskeyRegistration>,
     pending_authentications: HashMap<String, PasskeyAuthentication>,
     sessions: HashMap<String, String>,
+    /// Operator username -> linked civil identity.
+    links: HashMap<String, IdentityId>,
 }
 
 impl AuthState {
@@ -43,6 +47,7 @@ impl AuthState {
             pending_registrations: HashMap::new(),
             pending_authentications: HashMap::new(),
             sessions: HashMap::new(),
+            links: HashMap::new(),
         }
     }
 
@@ -63,6 +68,11 @@ impl AuthState {
         }
         for (token, username) in db.load_sessions()? {
             self.sessions.insert(token, username);
+        }
+        for (operator, identity) in db.load_links()? {
+            if let Ok(id) = IdentityId::parse(identity) {
+                self.links.insert(operator, id);
+            }
         }
         for (key, kind, state_json) in db.load_webauthn_states()? {
             let username = key
@@ -85,6 +95,21 @@ impl AuthState {
 
     pub(crate) fn operator(&self, username: &str) -> Option<&Operator> {
         self.operators.get(username)
+    }
+
+    pub(crate) fn link_identity(&mut self, username: &str, identity: IdentityId) {
+        self.operators
+            .entry(username.to_string())
+            .or_insert_with(|| Operator {
+                user_uuid: Uuid::new_v4(),
+                display_name: username.to_string(),
+                passkeys: Vec::new(),
+            });
+        self.links.insert(username.to_string(), identity);
+    }
+
+    pub(crate) fn linked_identity(&self, username: &str) -> Option<IdentityId> {
+        self.links.get(username).cloned()
     }
 
     fn register_start(
@@ -268,7 +293,13 @@ impl App {
         self.auth.session(token).map(str::to_string)
     }
 
-    fn persist_operator(&self, username: &str) {
+    pub fn auth_info(&self, token: &str) -> Option<(String, Option<IdentityId>)> {
+        let username = self.auth.session(token)?.to_string();
+        let linked = self.auth.linked_identity(&username);
+        Some((username, linked))
+    }
+
+    pub(crate) fn persist_operator(&self, username: &str) {
         let Some(db) = &self.events_db else {
             return;
         };
@@ -364,8 +395,10 @@ pub async fn me(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
-    let username = state
-        .with(|app| app.auth_session(token))
+    let (username, linked) = state
+        .with(|app| app.auth_info(token))
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid session token"))?;
-    Ok(Json(json!({ "username": username })))
+    Ok(Json(
+        json!({ "username": username, "linked_identity": linked }),
+    ))
 }

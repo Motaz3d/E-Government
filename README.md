@@ -60,15 +60,25 @@ Endpoints: `/` overview, `/identities` civil registry, `/events` signed event lo
 `/auth` passkey sign-in, `/healthz` status JSON, `POST /api/requests` envelope API.
 
 Environment:
-- `EGOV_DB` — SQLite database path (default `egov.db`; identities, signed events, signing key, operators).
+- `EGOV_DB` — SQLite database path (default `egov.db`; identities, signed events, operators, sessions).
+- `EGOV_KEY_PASSPHRASE` — passphrase for at-rest encryption of signing keys (Argon2id + AES-256-GCM).
 - `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGIN` — WebAuthn relying party (defaults `localhost` / `http://localhost:3000`).
 
 API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identity.list`,
-`event.list`, `event.get`, `event.verify`, `certificate.issue`, `certificate.list`, `certificate.verify`.
+`identity.link`, `event.list`, `event.get`, `event.verify`, `certificate.issue`,
+`certificate.list`, `certificate.verify`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
+Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`, `key.rotate`)
+require an `Authorization: Bearer <session>` header.
 
 Passkey auth (`/auth` page): `POST /auth/register/start`, `POST /auth/register/finish/{username}`,
 `POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`.
+
+Manual browser test (passkeys require a real authenticator):
+1. `cargo run -p egov-server` then open http://localhost:3000/auth
+2. Register a passkey (Touch ID / Windows Hello / security key), then sign in.
+3. Link the operator to a civil identity: `POST /api/requests` with action `identity.link`
+   and the session token — mirroring the EU Digital Identity Wallet binding (eIDAS-lite).
 
 ## License
 [EUPL-1.2](LICENSE) — European Union Public Licence v1.2 (free/libre, strong copyleft, EU-governance friendly).
