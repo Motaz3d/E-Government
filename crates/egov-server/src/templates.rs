@@ -1,5 +1,6 @@
 //! Server-side rendered pages (Maud) and HTMX fragments.
 
+use egov_core::application::Application;
 use egov_core::event_log::SignedEvent;
 use egov_core::identity::Identity;
 use egov_core::vc::SignedCredential;
@@ -195,6 +196,7 @@ fn layout(title: &str, content: Markup) -> Markup {
                         span.brand { "E-Government" }
                         a href="/" { "Overview" }
                         a href="/identities" { "Identities" }
+                        a href="/applications" { "Applications" }
                         a href="/events" { "Event log" }
                         a href="/certificates" { "Certificates" }
                         a href="/auth" { "Auth" }
@@ -243,10 +245,12 @@ pub fn home(identities: usize, events: usize, chain_ok: bool) -> Markup {
             }
             p {
                 "Actions: " code { "identity.register" } ", " code { "identity.get" } ", "
-                code { "identity.list" } ", " code { "event.list" } ", "
-                code { "event.verify" } ", " code { "event.get" } ", "
+                code { "identity.list" } ", " code { "identity.link" } ", "
+                code { "event.list" } ", " code { "event.verify" } ", " code { "event.get" } ", "
                 code { "certificate.issue" } ", " code { "certificate.list" } ", "
-                code { "certificate.verify" } "."
+                code { "certificate.verify" } ", " code { "application.submit" } ", "
+                code { "application.transition" } ", " code { "application.get" } ", "
+                code { "application.list" } ", " code { "key.rotate" } "."
             }
         },
     )
@@ -274,6 +278,36 @@ pub fn identities(identities: &[Identity]) -> Markup {
                                 td.mono { (identity.id) }
                                 td { (identity.display_name) }
                                 td { (identity.created_at.format("%Y-%m-%d %H:%M UTC")) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+pub fn applications(applications: &[Application]) -> Markup {
+    layout(
+        "Applications",
+        html! {
+            h1 { "Administrative applications" }
+            p.lead { "Workflow state is projected from the signed event log (submitted → in review → approved / rejected)." }
+            @if applications.is_empty() {
+                p.empty { "No applications submitted yet." }
+            } @else {
+                table {
+                    thead {
+                        tr { th { "Service" } th { "Subject" } th { "Status" } th { "Submitted" } th { "Application id" } }
+                    }
+                    tbody {
+                        @for application in applications {
+                            tr {
+                                td { (application.service) }
+                                td.mono { (application.subject) }
+                                td { (application.status.as_str()) }
+                                td { (application.submitted_at.format("%Y-%m-%d %H:%M UTC")) }
+                                td.mono { (application.id) }
                             }
                         }
                     }

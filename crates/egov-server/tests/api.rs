@@ -568,3 +568,115 @@ async fn identity_link_binds_operator_to_civil_identity() {
         IdentityId::derive("LU-1990-0001").to_string()
     );
 }
+
+#[tokio::test]
+async fn application_workflow_issues_certificate_on_approval() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let subject = IdentityId::derive("LU-1990-0001");
+
+    let submit = RequestEnvelope::new(
+        actor(),
+        "application.submit",
+        serde_json::json!({ "subject_id": subject, "service": "residence", "data": { "reason": "study" } }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &submit, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    let application_id = envelope.payload["application_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Illegal transition submitted -> approved is rejected.
+    let bad = RequestEnvelope::new(
+        actor(),
+        "application.transition",
+        serde_json::json!({ "application_id": application_id, "to": "approved" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &bad, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+
+    let review = RequestEnvelope::new(
+        actor(),
+        "application.transition",
+        serde_json::json!({ "application_id": application_id, "to": "in_review" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &review, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let approve = RequestEnvelope::new(
+        actor(),
+        "application.transition",
+        serde_json::json!({ "application_id": application_id, "to": "approved", "note": "ok" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &approve, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    let credential = envelope.payload["credential"].clone();
+    assert_eq!(credential["type"][1], "ServiceCertificate");
+
+    let verify = RequestEnvelope::new(
+        actor(),
+        "certificate.verify",
+        serde_json::json!({ "credential": credential }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["verified"], true);
+
+    let get = RequestEnvelope::new(
+        actor(),
+        "application.get",
+        serde_json::json!({ "application_id": application_id }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &get))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["application"]["status"], "approved");
+
+    let response = app
+        .oneshot(Request::get("/applications").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_string(response).await;
+    assert!(html.contains("residence"));
+    assert!(html.contains("approved"));
+}

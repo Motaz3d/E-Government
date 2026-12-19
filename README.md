@@ -56,8 +56,9 @@ cargo run -p egov-server          # http://127.0.0.1:3000 (PORT=… to override)
 cargo test --workspace            # unit + integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
-Endpoints: `/` overview, `/identities` civil registry, `/events` signed event log,
-`/auth` passkey sign-in, `/healthz` status JSON, `POST /api/requests` envelope API.
+Endpoints: `/` overview, `/identities` civil registry, `/applications` administrative workflow,
+`/events` signed event log, `/certificates` issued credentials, `/auth` passkey sign-in,
+`/healthz` status JSON, `POST /api/requests` envelope API.
 
 Environment:
 - `EGOV_DB` — SQLite database path (default `egov.db`; identities, signed events, operators, sessions).
@@ -66,10 +67,16 @@ Environment:
 
 API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identity.list`,
 `identity.link`, `event.list`, `event.get`, `event.verify`, `certificate.issue`,
-`certificate.list`, `certificate.verify`, `key.rotate`.
+`certificate.list`, `certificate.verify`, `application.submit`, `application.transition`,
+`application.get`, `application.list`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
-Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`, `key.rotate`)
-require an `Authorization: Bearer <session>` header.
+Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
+`application.submit`, `application.transition`, `key.rotate`) require an
+`Authorization: Bearer <session>` header.
+
+Modules: **civil registry** (identities), **certificates** (W3C Verifiable Credentials),
+**applications** (event-sourced administrative workflow: submitted → in_review → approved/rejected;
+approval auto-issues a `ServiceCertificate`).
 
 Passkey auth (`/auth` page): `POST /auth/register/start`, `POST /auth/register/finish/{username}`,
 `POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`.

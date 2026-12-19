@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
+use egov_core::application::{Application, ApplicationStatus};
 use egov_core::envelope::{RequestEnvelope, ResponseEnvelope};
 use egov_core::event_log::{EventLog, LogError};
 use egov_core::identity::{
@@ -20,6 +21,7 @@ use egov_core::vc::{Credential, ISSUER_DID, SignedCredential};
 use maud::Markup;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 pub mod auth;
 pub mod key;
@@ -328,6 +330,169 @@ impl App {
                     }
                 }
             }
+            "application.submit" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&subject).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown subject {subject}"),
+                    );
+                }
+                let service = request
+                    .payload
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .unwrap_or("general")
+                    .to_string();
+                let data = request.payload.get("data").cloned().unwrap_or(json!({}));
+                let application_id = Uuid::new_v4();
+                self.append_event(
+                    "application.submitted",
+                    request.actor.clone(),
+                    json!({
+                        "application_id": application_id,
+                        "subject_id": subject,
+                        "service": service,
+                        "data": data,
+                    }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "application_id": application_id, "status": "submitted" }),
+                )
+            }
+            "application.transition" => {
+                let Some(id_raw) = request
+                    .payload
+                    .get("application_id")
+                    .and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.application_id is required",
+                    );
+                };
+                let application_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid application_id"),
+                };
+                let Some(to_raw) = request.payload.get("to").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.to is required");
+                };
+                let Some(to) = ApplicationStatus::parse(to_raw) else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        format!("unknown status: {to_raw}"),
+                    );
+                };
+                let Some(application) = self
+                    .applications()
+                    .into_iter()
+                    .find(|a| a.id == application_id)
+                else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown application {application_id}"),
+                    );
+                };
+                if !application.status.can_transition_to(to) {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        format!(
+                            "cannot transition from {} to {}",
+                            application.status.as_str(),
+                            to.as_str()
+                        ),
+                    );
+                }
+                let note = request
+                    .payload
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.append_event(
+                    "application.transitioned",
+                    request.actor.clone(),
+                    json!({
+                        "application_id": application_id,
+                        "from": application.status,
+                        "to": to,
+                        "note": note,
+                    }),
+                );
+                if to == ApplicationStatus::Approved {
+                    let issuer = IdentityId::parse(ISSUER_DID).expect("static issuer DID");
+                    let claims = json!({
+                        "service": application.service,
+                        "application_id": application_id,
+                    });
+                    let credential = Credential::new(
+                        issuer,
+                        application.subject.clone(),
+                        "ServiceCertificate",
+                        claims,
+                    );
+                    let signed = SignedCredential::issue(
+                        credential,
+                        self.issuance_keys
+                            .last()
+                            .expect("at least one issuance key"),
+                    );
+                    self.append_event(
+                        "certificate.issued",
+                        request.actor.clone(),
+                        json!({ "credential": signed.clone(), "subject": application.subject }),
+                    );
+                    ResponseEnvelope::ok(
+                        request,
+                        json!({ "application_id": application_id, "status": to, "credential": signed }),
+                    )
+                } else {
+                    ResponseEnvelope::ok(
+                        request,
+                        json!({ "application_id": application_id, "status": to }),
+                    )
+                }
+            }
+            "application.get" => {
+                let Some(id_raw) = request
+                    .payload
+                    .get("application_id")
+                    .and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.application_id is required",
+                    );
+                };
+                let application_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid application_id"),
+                };
+                match self
+                    .applications()
+                    .into_iter()
+                    .find(|a| a.id == application_id)
+                {
+                    Some(application) => {
+                        ResponseEnvelope::ok(request, json!({ "application": application }))
+                    }
+                    None => ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown application {application_id}"),
+                    ),
+                }
+            }
+            "application.list" => {
+                ResponseEnvelope::ok(request, json!({ "applications": self.applications() }))
+            }
             "key.rotate" => {
                 let new_key = EventLog::generate_key();
                 let public_hex = hex::encode(new_key.verifying_key().to_bytes());
@@ -368,12 +533,22 @@ impl App {
             .filter_map(|value| serde_json::from_value(value.clone()).ok())
             .collect()
     }
+
+    /// Project all administrative applications from the event log.
+    pub fn applications(&self) -> Vec<Application> {
+        Application::project(self.log.events())
+    }
 }
 
 fn is_sensitive(action: &str) -> bool {
     matches!(
         action,
-        "identity.register" | "identity.link" | "certificate.issue" | "key.rotate"
+        "identity.register"
+            | "identity.link"
+            | "certificate.issue"
+            | "application.submit"
+            | "application.transition"
+            | "key.rotate"
     )
 }
 
@@ -425,6 +600,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/identities", get(identities_page).post(create_identity))
+        .route("/applications", get(applications_page))
         .route("/events", get(events_page))
         .route("/events/table", get(events_table_fragment))
         .route("/certificates", get(certificates_page))
@@ -486,6 +662,11 @@ async fn create_identity(
         tracing::warn!(%err, "identity registration rejected");
     }
     Redirect::to("/identities").into_response()
+}
+
+async fn applications_page(State(state): State<AppState>) -> Html<String> {
+    let applications = state.with(|app| app.applications());
+    page(templates::applications(&applications))
 }
 
 async fn events_page(State(state): State<AppState>) -> Html<String> {
