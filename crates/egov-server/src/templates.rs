@@ -1,5 +1,7 @@
 //! Server-side rendered pages (Maud) and HTMX fragments.
 
+use std::collections::HashSet;
+
 use egov_core::application::Application;
 use egov_core::event_log::SignedEvent;
 use egov_core::identity::Identity;
@@ -92,7 +94,7 @@ pre {
   font-size: 0.82rem;
 }
 .empty { color: var(--muted); font-style: italic; }
-#auth-status { margin-top: 1rem; font-weight: 600; }
+#auth-status, #app-status { margin-top: 1rem; font-weight: 600; }
 "#;
 
 const AUTH_JS: &str = r#"
@@ -179,6 +181,44 @@ async function loginPasskey() {
 }
 "#;
 
+const APPLICATIONS_JS: &str = r#"
+function appStatus(msg) {
+  const el = document.getElementById('app-status');
+  if (el) el.textContent = msg;
+}
+async function egovSend(action, payload) {
+  const token = localStorage.getItem('egov_session');
+  if (!token) { appStatus('Sign in at /auth first to get a session token.'); return null; }
+  const body = {
+    id: crypto.randomUUID(),
+    actor: 'did:egov:00000000000000000000000000000000',
+    action: action,
+    payload: payload,
+    issued_at: new Date().toISOString()
+  };
+  const resp = await fetch('/api/requests', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+    body: JSON.stringify(body)
+  });
+  const data = await resp.json();
+  if (data.status === 'ok') return data;
+  appStatus('Rejected: ' + ((data.payload && data.payload.reason) || data.status));
+  return null;
+}
+async function submitApplication() {
+  const registry_key = document.getElementById('app-registry-key').value.trim();
+  const service = document.getElementById('app-service').value.trim() || 'general';
+  if (!registry_key) { appStatus('Enter a registry key.'); return; }
+  const data = await egovSend('application.submit', { registry_key: registry_key, service: service, data: {} });
+  if (data) location.reload();
+}
+async function transitionApplication(id, to) {
+  const data = await egovSend('application.transition', { application_id: id, to: to });
+  if (data) location.reload();
+}
+"#;
+
 fn layout(title: &str, content: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -248,9 +288,10 @@ pub fn home(identities: usize, events: usize, chain_ok: bool) -> Markup {
                 code { "identity.list" } ", " code { "identity.link" } ", "
                 code { "event.list" } ", " code { "event.verify" } ", " code { "event.get" } ", "
                 code { "certificate.issue" } ", " code { "certificate.list" } ", "
-                code { "certificate.verify" } ", " code { "application.submit" } ", "
-                code { "application.transition" } ", " code { "application.get" } ", "
-                code { "application.list" } ", " code { "key.rotate" } "."
+                code { "certificate.verify" } ", " code { "certificate.revoke" } ", "
+                code { "application.submit" } ", " code { "application.transition" } ", "
+                code { "application.get" } ", " code { "application.list" } ", "
+                code { "key.rotate" } "."
             }
         },
     )
@@ -293,12 +334,19 @@ pub fn applications(applications: &[Application]) -> Markup {
         html! {
             h1 { "Administrative applications" }
             p.lead { "Workflow state is projected from the signed event log (submitted → in review → approved / rejected)." }
+            div.card {
+                h2 { "Submit application" }
+                label { "Registry key" input type="text" id="app-registry-key" placeholder="LU-1990-0001"; }
+                label { "Service" input type="text" id="app-service" placeholder="residence"; }
+                button type="button" onclick="submitApplication()" { "Submit application" }
+            }
+            p id="app-status" {}
             @if applications.is_empty() {
                 p.empty { "No applications submitted yet." }
             } @else {
                 table {
                     thead {
-                        tr { th { "Service" } th { "Subject" } th { "Status" } th { "Submitted" } th { "Application id" } }
+                        tr { th { "Service" } th { "Subject" } th { "Status" } th { "Submitted" } th { "Application id" } th { "Action" } }
                     }
                     tbody {
                         @for application in applications {
@@ -308,11 +356,23 @@ pub fn applications(applications: &[Application]) -> Markup {
                                 td { (application.status.as_str()) }
                                 td { (application.submitted_at.format("%Y-%m-%d %H:%M UTC")) }
                                 td.mono { (application.id) }
+                                td {
+                                    @if application.status.as_str() == "submitted" {
+                                        button type="button" onclick=(format!("transitionApplication('{}', 'in_review')", application.id)) { "Start review" }
+                                    } @else if application.status.as_str() == "in_review" {
+                                        button type="button" onclick=(format!("transitionApplication('{}', 'approved')", application.id)) { "Approve" }
+                                        " "
+                                        button type="button" onclick=(format!("transitionApplication('{}', 'rejected')", application.id)) { "Reject" }
+                                    } @else {
+                                        "—"
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            script { (PreEscaped(APPLICATIONS_JS)) }
         },
     )
 }
@@ -372,7 +432,7 @@ fn events_table_inner(events: &[SignedEvent], chain_ok: bool) -> Markup {
     }
 }
 
-pub fn certificates(credentials: &[SignedCredential]) -> Markup {
+pub fn certificates(credentials: &[SignedCredential], revoked: &HashSet<String>) -> Markup {
     layout(
         "Certificates",
         html! {
@@ -383,7 +443,7 @@ pub fn certificates(credentials: &[SignedCredential]) -> Markup {
             } @else {
                 table {
                     thead {
-                        tr { th { "Type" } th { "Subject" } th { "Issued" } th { "Credential id" } th { "Proof" } }
+                        tr { th { "Type" } th { "Subject" } th { "Issued" } th { "Status" } th { "Credential id" } th { "Proof" } }
                     }
                     tbody {
                         @for credential in credentials {
@@ -391,6 +451,13 @@ pub fn certificates(credentials: &[SignedCredential]) -> Markup {
                                 td { (credential.credential.types.get(1).cloned().unwrap_or_default()) }
                                 td.mono { (credential.credential.subject) }
                                 td { (credential.credential.issuance_date.format("%Y-%m-%d %H:%M UTC")) }
+                                td {
+                                    @if revoked.contains(&credential.credential.id) {
+                                        strong.bad { "revoked" }
+                                    } @else {
+                                        strong.ok { "active" }
+                                    }
+                                }
                                 td.mono { (credential.credential.id) }
                                 td.mono { (credential.proof.proof_type) }
                             }

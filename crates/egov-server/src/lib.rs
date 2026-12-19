@@ -1,6 +1,7 @@
 //! HTTP layer: axum + Maud server-side rendering + HTMX fragments,
 //! on top of the core primitives in `egov-core`.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -319,25 +320,77 @@ impl App {
                 };
                 match serde_json::from_value::<SignedCredential>(value.clone()) {
                     Ok(signed) => {
-                        let verified = self
+                        let signature_valid = self
                             .issuance_keys
                             .iter()
                             .any(|key| signed.verify(&key.verifying_key()));
-                        ResponseEnvelope::ok(request, json!({ "verified": verified }))
+                        let revoked = self
+                            .revoked_credential_ids()
+                            .contains(&signed.credential.id);
+                        ResponseEnvelope::ok(
+                            request,
+                            json!({
+                                "verified": signature_valid && !revoked,
+                                "revoked": revoked,
+                            }),
+                        )
                     }
                     Err(err) => {
                         ResponseEnvelope::rejected(request, format!("invalid credential: {err}"))
                     }
                 }
             }
-            "application.submit" => {
-                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+            "certificate.revoke" => {
+                let Some(credential_id) =
+                    request.payload.get("credential_id").and_then(Value::as_str)
                 else {
-                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.credential_id is required",
+                    );
                 };
-                let subject = match IdentityId::parse(subject_raw) {
-                    Ok(subject) => subject,
-                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                let exists = self
+                    .issued_credentials()
+                    .iter()
+                    .any(|credential| credential.credential.id == credential_id);
+                if !exists {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown credential {credential_id}"),
+                    );
+                }
+                let reason = request
+                    .payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.append_event(
+                    "certificate.revoked",
+                    request.actor.clone(),
+                    json!({ "credential_id": credential_id, "reason": reason }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "revoked": true, "credential_id": credential_id }),
+                )
+            }
+            "application.submit" => {
+                let subject = if let Some(raw) =
+                    request.payload.get("subject_id").and_then(Value::as_str)
+                {
+                    match IdentityId::parse(raw) {
+                        Ok(subject) => subject,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    }
+                } else if let Some(key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                {
+                    IdentityId::derive(key)
+                } else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.subject_id or payload.registry_key is required",
+                    );
                 };
                 if self.identities.get(&subject).is_none() {
                     return ResponseEnvelope::not_found(
@@ -534,6 +587,23 @@ impl App {
             .collect()
     }
 
+    /// Credential ids that have been revoked (from `certificate.revoked` events).
+    pub fn revoked_credential_ids(&self) -> HashSet<String> {
+        self.log
+            .events()
+            .iter()
+            .filter(|event| event.body.kind == "certificate.revoked")
+            .filter_map(|event| {
+                event
+                    .body
+                    .payload
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
     /// Project all administrative applications from the event log.
     pub fn applications(&self) -> Vec<Application> {
         Application::project(self.log.events())
@@ -546,6 +616,7 @@ fn is_sensitive(action: &str) -> bool {
         "identity.register"
             | "identity.link"
             | "certificate.issue"
+            | "certificate.revoke"
             | "application.submit"
             | "application.transition"
             | "key.rotate"
@@ -682,8 +753,9 @@ async fn events_table_fragment(State(state): State<AppState>) -> Html<String> {
 }
 
 async fn certificates_page(State(state): State<AppState>) -> Html<String> {
-    let credentials = state.with(|app| app.issued_credentials());
-    page(templates::certificates(&credentials))
+    let (credentials, revoked) =
+        state.with(|app| (app.issued_credentials(), app.revoked_credential_ids()));
+    page(templates::certificates(&credentials, &revoked))
 }
 
 async fn auth_page() -> Html<String> {

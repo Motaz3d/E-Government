@@ -680,3 +680,86 @@ async fn application_workflow_issues_certificate_on_approval() {
     assert!(html.contains("residence"));
     assert!(html.contains("approved"));
 }
+
+#[tokio::test]
+async fn certificate_revoke_invalidates_verification() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let issue = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({
+            "subject_id": IdentityId::derive("LU-1990-0001"),
+            "type": "EducationalCertificate",
+            "claims": { "degree": "BSc" }
+        }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &issue, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let credential = envelope.payload["credential"].clone();
+    let credential_id = credential["id"].as_str().unwrap().to_string();
+
+    let verify = RequestEnvelope::new(
+        actor(),
+        "certificate.verify",
+        serde_json::json!({ "credential": credential }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["verified"], true);
+    assert_eq!(envelope.payload["revoked"], false);
+
+    let revoke = RequestEnvelope::new(
+        actor(),
+        "certificate.revoke",
+        serde_json::json!({ "credential_id": credential_id, "reason": "issued in error" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &revoke, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["revoked"], true);
+
+    let verify = RequestEnvelope::new(
+        actor(),
+        "certificate.verify",
+        serde_json::json!({ "credential": credential }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["verified"], false);
+    assert_eq!(envelope.payload["revoked"], true);
+
+    let response = app
+        .oneshot(Request::get("/certificates").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = body_string(response).await;
+    assert!(html.contains("revoked"));
+}
