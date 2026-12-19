@@ -1,14 +1,19 @@
 //! Documents — a signed, timestamped record that a subject signed a document
 //! hash (QES-lite: platform-attested signing with a tamper-evident timestamp,
 //! where the event chain itself provides the timestamp proof).
+//!
+//! Also provides a [`SignedTimestamp`] token (TSA-like): a signed attestation
+//! binding a hash to a point in time.
 
 use chrono::{DateTime, Utc};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::event_log::SignedEvent;
 use crate::identity::IdentityId;
+use crate::vc::{ISSUER_DID, Proof};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignedDocument {
@@ -54,6 +59,52 @@ impl SignedDocument {
     }
 }
 
+/// A timestamp token binding a hash to a point in time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimestampToken {
+    pub hash: String,
+    pub timestamped_at: DateTime<Utc>,
+}
+
+/// A signed timestamp token (TSA-like, Ed25519 instead of RFC 3161 CMS).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedTimestamp {
+    #[serde(flatten)]
+    pub token: TimestampToken,
+    pub proof: Proof,
+}
+
+impl SignedTimestamp {
+    pub fn issue(token: TimestampToken, signing_key: &SigningKey) -> Self {
+        let digest = Sha256::digest(
+            serde_json::to_vec(&token).expect("timestamp token is always serializable"),
+        );
+        let signature = signing_key.sign(&digest);
+        Self {
+            token,
+            proof: Proof {
+                proof_type: "Ed25519Signature2020".to_string(),
+                created: Utc::now(),
+                verification_method: format!("{ISSUER_DID}#key-1"),
+                proof_value: hex::encode(signature.to_bytes()),
+            },
+        }
+    }
+
+    pub fn verify(&self, verifying_key: &VerifyingKey) -> bool {
+        let digest = Sha256::digest(
+            serde_json::to_vec(&self.token).expect("timestamp token is always serializable"),
+        );
+        let Ok(bytes) = hex::decode(&self.proof.proof_value) else {
+            return false;
+        };
+        let Ok(signature) = Signature::from_slice(&bytes) else {
+            return false;
+        };
+        verifying_key.verify(&digest, &signature).is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +127,16 @@ mod tests {
         let docs = SignedDocument::project(log.events());
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].hash, hash);
+    }
+
+    #[test]
+    fn signed_timestamp_round_trips() {
+        let key = EventLog::generate_key();
+        let token = TimestampToken {
+            hash: "abc".to_string(),
+            timestamped_at: Utc::now(),
+        };
+        let signed = SignedTimestamp::issue(token, &key);
+        assert!(signed.verify(&key.verifying_key()));
     }
 }

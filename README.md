@@ -80,9 +80,10 @@ API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identi
 `consent.grant`, `consent.revoke`, `consent.get`, `consent.list`, `consent.check`,
 `wallet.list`, `wallet.disclose`, `wallet.verify`,
 `service.register`, `service.list`, `service.get`, `service.discover`,
-`document.sign`, `document.verify`,
+`document.sign`, `document.verify`, `document.timestamp`, `document.verify_timestamp`,
+`data.exchange`,
 `totp.enroll`, `totp.verify`, `notification.send`, `payment.initiate`, `payment.settle`,
-`payment.refund`, `payment.get`, `payment.list`, `payment.reconcile`, `key.rotate`.
+`payment.refund`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
 `certificate.revoke`, `application.submit`, `application.transition`, `consent.grant`,

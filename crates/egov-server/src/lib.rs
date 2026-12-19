@@ -14,7 +14,7 @@ use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use egov_core::application::{Application, ApplicationStatus};
 use egov_core::consent::Consent;
-use egov_core::document::SignedDocument;
+use egov_core::document::{SignedDocument, SignedTimestamp, TimestampToken};
 use egov_core::envelope::{RequestEnvelope, ResponseEnvelope};
 use egov_core::event_log::{EventLog, LogError};
 use egov_core::identity::{
@@ -1446,6 +1446,15 @@ impl App {
             }
             "payment.reconcile" => {
                 let payments = self.payments();
+                let open_count = payments
+                    .iter()
+                    .filter(|p| p.status == PaymentStatus::Authorized)
+                    .count();
+                let open_minor = payments
+                    .iter()
+                    .filter(|p| p.status == PaymentStatus::Authorized)
+                    .map(|p| p.amount)
+                    .sum::<i64>();
                 let summary = json!({
                     "total": payments.len(),
                     "initiated": payments.iter().filter(|p| p.status == PaymentStatus::Initiated).count(),
@@ -1453,10 +1462,131 @@ impl App {
                     "settled": payments.iter().filter(|p| p.status == PaymentStatus::Settled).count(),
                     "refunded": payments.iter().filter(|p| p.status == PaymentStatus::Refunded).count(),
                     "failed": payments.iter().filter(|p| p.status == PaymentStatus::Failed).count(),
+                    "open": open_count,
+                    "open_minor": open_minor,
                     "settled_minor": payments.iter().filter(|p| p.status == PaymentStatus::Settled).map(|p| p.amount).sum::<i64>(),
                     "refunded_minor": payments.iter().filter(|p| p.status == PaymentStatus::Refunded).map(|p| p.amount).sum::<i64>(),
                 });
                 ResponseEnvelope::ok(request, json!({ "summary": summary, "payments": payments }))
+            }
+            "payment.export" => {
+                let payments = self.payments();
+                let mut csv = String::from(
+                    "id,payer,amount,currency,status,provider_ref,reference,idempotency_key,created_at\n",
+                );
+                for payment in &payments {
+                    csv.push_str(&format!(
+                        "{},{},{},{},{},{},{},{},{}\n",
+                        payment.id,
+                        payment.payer,
+                        payment.amount,
+                        payment.currency,
+                        payment.status.as_str(),
+                        payment.provider_ref.as_deref().unwrap_or(""),
+                        payment.reference.as_deref().unwrap_or(""),
+                        payment.idempotency_key.as_deref().unwrap_or(""),
+                        payment.created_at.to_rfc3339(),
+                    ));
+                }
+                ResponseEnvelope::ok(request, json!({ "csv": csv }))
+            }
+            "data.exchange" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let Some(grantee_raw) = request.payload.get("grantee_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.grantee_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let grantee = match IdentityId::parse(grantee_raw) {
+                    Ok(grantee) => grantee,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let Some(scope) = request.payload.get("scope").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.scope is required");
+                };
+                let now = Utc::now();
+                let allowed = self.consents().iter().any(|c| {
+                    c.subject == subject
+                        && c.grantee == grantee
+                        && c.is_active(now)
+                        && c.covers(scope)
+                });
+                if !allowed {
+                    return ResponseEnvelope::rejected(request, "no active consent for this scope");
+                }
+                let value = if scope == "name" {
+                    self.identities
+                        .get(&subject)
+                        .map(|identity| json!(identity.display_name))
+                } else {
+                    self.issued_credentials()
+                        .into_iter()
+                        .find(|c| c.credential.subject == subject)
+                        .and_then(|c| c.credential.claims.get(scope).cloned())
+                };
+                match value {
+                    Some(value) => ResponseEnvelope::ok(
+                        request,
+                        json!({ "granted": true, "scope": scope, "value": value }),
+                    ),
+                    None => ResponseEnvelope::not_found(
+                        request,
+                        format!("no data available for scope {scope}"),
+                    ),
+                }
+            }
+            "document.timestamp" => {
+                let Some(id_raw) = request.payload.get("document_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.document_id is required");
+                };
+                let document_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid document_id"),
+                };
+                let Some(document) = SignedDocument::project(self.log.events())
+                    .into_iter()
+                    .find(|d| d.document_id == document_id)
+                else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown document {document_id}"),
+                    );
+                };
+                let token = TimestampToken {
+                    hash: document.hash,
+                    timestamped_at: Utc::now(),
+                };
+                let signed = SignedTimestamp::issue(
+                    token,
+                    self.issuance_keys
+                        .last()
+                        .expect("at least one issuance key"),
+                );
+                ResponseEnvelope::ok(request, json!({ "timestamp": signed }))
+            }
+            "document.verify_timestamp" => {
+                let Some(value) = request.payload.get("timestamp") else {
+                    return ResponseEnvelope::rejected(request, "payload.timestamp is required");
+                };
+                match serde_json::from_value::<SignedTimestamp>(value.clone()) {
+                    Ok(signed) => {
+                        let verified = self
+                            .issuance_keys
+                            .iter()
+                            .any(|key| signed.verify(&key.verifying_key()));
+                        ResponseEnvelope::ok(request, json!({ "verified": verified }))
+                    }
+                    Err(err) => {
+                        ResponseEnvelope::rejected(request, format!("invalid timestamp: {err}"))
+                    }
+                }
             }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
