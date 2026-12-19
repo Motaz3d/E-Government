@@ -11,4 +11,5 @@ pub mod event_log;
 pub mod identity;
 pub mod notify;
 pub mod otp;
+pub mod payment;
 pub mod vc;

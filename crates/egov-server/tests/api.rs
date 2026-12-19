@@ -934,3 +934,72 @@ async fn notification_send_records_event() {
     let html = body_string(response).await;
     assert!(html.contains("notification.sent"));
 }
+
+#[tokio::test]
+async fn payment_lifecycle_initiate_settle_refund() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let payer = IdentityId::derive("LU-1990-0001");
+
+    let initiate = RequestEnvelope::new(
+        actor(),
+        "payment.initiate",
+        serde_json::json!({ "payer_id": payer, "amount": 2500, "currency": "EUR", "reference": "app-1" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &initiate, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["status"], "authorized");
+    let payment_id = envelope.payload["payment_id"].as_str().unwrap().to_string();
+
+    let settle = RequestEnvelope::new(
+        actor(),
+        "payment.settle",
+        serde_json::json!({ "payment_id": payment_id }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &settle, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let refund = RequestEnvelope::new(
+        actor(),
+        "payment.refund",
+        serde_json::json!({ "payment_id": payment_id }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &refund, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let get = RequestEnvelope::new(
+        actor(),
+        "payment.get",
+        serde_json::json!({ "payment_id": payment_id }),
+    );
+    let response = app.oneshot(post_json("/api/requests", &get)).await.unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["payment"]["status"], "refunded");
+    assert_eq!(envelope.payload["payment"]["amount"], 2500);
+}

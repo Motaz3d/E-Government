@@ -20,6 +20,7 @@ use egov_core::identity::{
 };
 use egov_core::notify::{Channel, Notification, Notifier};
 use egov_core::otp;
+use egov_core::payment::{Payment, PaymentProvider, PaymentStatus};
 use egov_core::vc::{
     Credential, ISSUER_DID, SignedCredential, SignedStatusList, StatusList2021,
     build_revocation_list,
@@ -61,6 +62,7 @@ pub struct App {
     pub(crate) auth: AuthState,
     pub(crate) totp_secrets: HashMap<IdentityId, Vec<u8>>,
     pub(crate) notifier: Box<dyn Notifier>,
+    pub(crate) payment_provider: Box<dyn PaymentProvider>,
 }
 
 impl Default for App {
@@ -83,6 +85,20 @@ impl Notifier for ConsoleNotifier {
     }
 }
 
+struct MockPaymentProvider;
+
+impl PaymentProvider for MockPaymentProvider {
+    fn authorize(
+        &self,
+        amount_minor: i64,
+        currency: &str,
+        reference: &str,
+    ) -> Result<String, String> {
+        tracing::info!(amount_minor, currency, reference, "mock payment authorized");
+        Ok(format!("mock-{}", Uuid::new_v4()))
+    }
+}
+
 impl App {
     /// In-memory application (used by tests).
     pub fn new() -> Self {
@@ -94,6 +110,7 @@ impl App {
             auth: AuthState::new(),
             totp_secrets: HashMap::new(),
             notifier: Box::new(ConsoleNotifier),
+            payment_provider: Box::new(MockPaymentProvider),
         }
     }
 
@@ -137,6 +154,7 @@ impl App {
             auth,
             totp_secrets: HashMap::new(),
             notifier: Box::new(ConsoleNotifier),
+            payment_provider: Box::new(MockPaymentProvider),
         })
     }
 
@@ -674,6 +692,155 @@ impl App {
                     }
                 }
             }
+            "payment.initiate" => {
+                let Some(payer_raw) = request.payload.get("payer_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.payer_id is required");
+                };
+                let payer = match IdentityId::parse(payer_raw) {
+                    Ok(payer) => payer,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&payer).is_none() {
+                    return ResponseEnvelope::not_found(request, format!("unknown payer {payer}"));
+                }
+                let amount = request
+                    .payload
+                    .get("amount")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if amount <= 0 {
+                    return ResponseEnvelope::rejected(request, "amount must be positive");
+                }
+                let currency = request
+                    .payload
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EUR")
+                    .to_string();
+                let reference = request
+                    .payload
+                    .get("reference")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let payment_id = Uuid::new_v4();
+                self.append_event(
+                    "payment.initiated",
+                    request.actor.clone(),
+                    json!({
+                        "payment_id": payment_id,
+                        "payer_id": payer,
+                        "amount": amount,
+                        "currency": currency,
+                        "reference": reference,
+                    }),
+                );
+                match self.payment_provider.authorize(
+                    amount,
+                    &currency,
+                    reference.as_deref().unwrap_or(""),
+                ) {
+                    Ok(provider_ref) => {
+                        self.append_event(
+                            "payment.authorized",
+                            request.actor.clone(),
+                            json!({ "payment_id": payment_id, "provider_ref": provider_ref }),
+                        );
+                        ResponseEnvelope::ok(
+                            request,
+                            json!({ "payment_id": payment_id, "status": "authorized", "provider_ref": provider_ref }),
+                        )
+                    }
+                    Err(reason) => {
+                        self.append_event(
+                            "payment.failed",
+                            request.actor.clone(),
+                            json!({ "payment_id": payment_id, "reason": reason }),
+                        );
+                        ResponseEnvelope::ok(
+                            request,
+                            json!({ "payment_id": payment_id, "status": "failed", "reason": reason }),
+                        )
+                    }
+                }
+            }
+            "payment.settle" => {
+                let Some(id_raw) = request.payload.get("payment_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.payment_id is required");
+                };
+                let payment_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid payment_id"),
+                };
+                let Some(payment) = self.payments().into_iter().find(|p| p.id == payment_id) else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown payment {payment_id}"),
+                    );
+                };
+                if !payment.status.can_transition_to(PaymentStatus::Settled) {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        format!("cannot settle a {} payment", payment.status.as_str()),
+                    );
+                }
+                self.append_event(
+                    "payment.settled",
+                    request.actor.clone(),
+                    json!({ "payment_id": payment_id }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "payment_id": payment_id, "status": "settled" }),
+                )
+            }
+            "payment.refund" => {
+                let Some(id_raw) = request.payload.get("payment_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.payment_id is required");
+                };
+                let payment_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid payment_id"),
+                };
+                let Some(payment) = self.payments().into_iter().find(|p| p.id == payment_id) else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown payment {payment_id}"),
+                    );
+                };
+                if !payment.status.can_transition_to(PaymentStatus::Refunded) {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        format!("cannot refund a {} payment", payment.status.as_str()),
+                    );
+                }
+                self.append_event(
+                    "payment.refunded",
+                    request.actor.clone(),
+                    json!({ "payment_id": payment_id }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "payment_id": payment_id, "status": "refunded" }),
+                )
+            }
+            "payment.get" => {
+                let Some(id_raw) = request.payload.get("payment_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.payment_id is required");
+                };
+                let payment_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid payment_id"),
+                };
+                match self.payments().into_iter().find(|p| p.id == payment_id) {
+                    Some(payment) => ResponseEnvelope::ok(request, json!({ "payment": payment })),
+                    None => ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown payment {payment_id}"),
+                    ),
+                }
+            }
+            "payment.list" => ResponseEnvelope::ok(request, json!({ "payments": self.payments() })),
             "key.rotate" => {
                 let new_key = EventLog::generate_key();
                 let public_hex = hex::encode(new_key.verifying_key().to_bytes());
@@ -768,6 +935,11 @@ impl App {
     pub fn applications(&self) -> Vec<Application> {
         Application::project(self.log.events())
     }
+
+    /// Project all payments from the event log.
+    pub fn payments(&self) -> Vec<Payment> {
+        Payment::project(self.log.events())
+    }
 }
 
 fn is_sensitive(action: &str) -> bool {
@@ -781,6 +953,9 @@ fn is_sensitive(action: &str) -> bool {
             | "application.transition"
             | "totp.enroll"
             | "notification.send"
+            | "payment.initiate"
+            | "payment.settle"
+            | "payment.refund"
             | "key.rotate"
     )
 }
