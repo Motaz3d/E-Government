@@ -8,6 +8,7 @@
 pub mod application;
 pub mod envelope;
 pub mod event_log;
+pub mod iban;
 pub mod identity;
 pub mod notify;
 pub mod otp;

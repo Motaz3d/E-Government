@@ -20,7 +20,9 @@ use egov_core::identity::{
 };
 use egov_core::notify::{Channel, Notification, Notifier};
 use egov_core::otp;
-use egov_core::payment::{Payment, PaymentProvider, PaymentStatus};
+use egov_core::payment::{
+    Payment, PaymentProvider, PaymentRequest, PaymentStatus, build_sepa_credit_transfer_xml,
+};
 use egov_core::vc::{
     Credential, ISSUER_DID, SignedCredential, SignedStatusList, StatusList2021,
     build_revocation_list,
@@ -88,14 +90,72 @@ impl Notifier for ConsoleNotifier {
 struct MockPaymentProvider;
 
 impl PaymentProvider for MockPaymentProvider {
-    fn authorize(
-        &self,
-        amount_minor: i64,
-        currency: &str,
-        reference: &str,
-    ) -> Result<String, String> {
-        tracing::info!(amount_minor, currency, reference, "mock payment authorized");
+    fn authorize(&self, request: &PaymentRequest) -> Result<String, String> {
+        tracing::info!(amount_minor = request.amount_minor, currency = %request.currency, "mock payment authorized");
         Ok(format!("mock-{}", Uuid::new_v4()))
+    }
+}
+
+/// SEPA Instant provider: validates IBANs and produces an ISO 20022 `pain.001`
+/// credit-transfer instruction. Submit the XML to a bank/PSP gateway in production.
+struct SepaProvider {
+    creditor_iban: String,
+    creditor_name: String,
+}
+
+impl SepaProvider {
+    fn from_env() -> Self {
+        Self {
+            creditor_iban: std::env::var("SEPA_CREDITOR_IBAN").unwrap_or_default(),
+            creditor_name: std::env::var("SEPA_CREDITOR_NAME")
+                .unwrap_or_else(|_| "E-Government".to_string()),
+        }
+    }
+}
+
+impl PaymentProvider for SepaProvider {
+    fn authorize(&self, request: &PaymentRequest) -> Result<String, String> {
+        if !egov_core::iban::validate_iban(&self.creditor_iban) {
+            return Err("SEPA creditor IBAN is invalid (set SEPA_CREDITOR_IBAN)".to_string());
+        }
+        let payer_iban = request
+            .payer_iban
+            .as_deref()
+            .ok_or("payer_iban is required for SEPA payments")?;
+        if !egov_core::iban::validate_iban(payer_iban) {
+            return Err(format!("invalid payer IBAN: {payer_iban}"));
+        }
+        let msg_id = format!("sepa-{}", Uuid::new_v4());
+        let xml = build_sepa_credit_transfer_xml(
+            &msg_id,
+            &self.creditor_name,
+            &self.creditor_iban,
+            payer_iban,
+            request.amount_minor,
+            &request.currency,
+            request.reference.as_deref().unwrap_or(""),
+        );
+        tracing::info!(bytes = xml.len(), "SEPA pain.001 instruction generated");
+        Ok(msg_id)
+    }
+}
+
+struct Psd2Provider;
+
+impl PaymentProvider for Psd2Provider {
+    fn authorize(&self, _request: &PaymentRequest) -> Result<String, String> {
+        Err("PSD2 provider not configured: set PSD2_* environment variables".to_string())
+    }
+}
+
+fn payment_provider() -> Box<dyn PaymentProvider> {
+    match std::env::var("PAYMENT_PROVIDER")
+        .as_deref()
+        .unwrap_or("mock")
+    {
+        "sepa" => Box::new(SepaProvider::from_env()),
+        "psd2" => Box::new(Psd2Provider),
+        _ => Box::new(MockPaymentProvider),
     }
 }
 
@@ -110,7 +170,7 @@ impl App {
             auth: AuthState::new(),
             totp_secrets: HashMap::new(),
             notifier: Box::new(ConsoleNotifier),
-            payment_provider: Box::new(MockPaymentProvider),
+            payment_provider: payment_provider(),
         }
     }
 
@@ -154,7 +214,7 @@ impl App {
             auth,
             totp_secrets: HashMap::new(),
             notifier: Box::new(ConsoleNotifier),
-            payment_provider: Box::new(MockPaymentProvider),
+            payment_provider: payment_provider(),
         })
     }
 
@@ -723,6 +783,11 @@ impl App {
                     .get("reference")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let payer_iban = request
+                    .payload
+                    .get("iban")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let payment_id = Uuid::new_v4();
                 self.append_event(
                     "payment.initiated",
@@ -735,11 +800,13 @@ impl App {
                         "reference": reference,
                     }),
                 );
-                match self.payment_provider.authorize(
-                    amount,
-                    &currency,
-                    reference.as_deref().unwrap_or(""),
-                ) {
+                let payment_request = PaymentRequest {
+                    amount_minor: amount,
+                    currency: currency.clone(),
+                    reference: reference.clone(),
+                    payer_iban,
+                };
+                match self.payment_provider.authorize(&payment_request) {
                     Ok(provider_ref) => {
                         self.append_event(
                             "payment.authorized",
@@ -1009,6 +1076,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(home))
         .route("/identities", get(identities_page).post(create_identity))
         .route("/applications", get(applications_page))
+        .route("/payments", get(payments_page))
         .route("/events", get(events_page))
         .route("/events/table", get(events_table_fragment))
         .route("/certificates", get(certificates_page))
@@ -1076,6 +1144,11 @@ async fn create_identity(
 async fn applications_page(State(state): State<AppState>) -> Html<String> {
     let applications = state.with(|app| app.applications());
     page(templates::applications(&applications))
+}
+
+async fn payments_page(State(state): State<AppState>) -> Html<String> {
+    let payments = state.with(|app| app.payments());
+    page(templates::payments(&payments))
 }
 
 async fn events_page(State(state): State<AppState>) -> Html<String> {

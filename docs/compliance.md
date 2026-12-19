@@ -42,9 +42,9 @@ targets. This is a living document; each row is traceable to code.
 - **Supply chain:** CycloneDX SBOM generated in CI (NIS2/CRA).
 - **Encryption:** signing keys encrypted at rest (Argon2id + AES-256-GCM).
 
-## Gaps (next)
+## Gaps & evidence documents
 
-- Formal DPIA (GDPR Art. 35) and record-of-processing (Art. 30) documents.
-- Incident response plan (NIS2 Art. 21).
-- Accessibility audit (WCAG 2.2 AA) — current UI is not yet fully audited.
-- Threat model / pentest report (CRA, ISO 27001 A.12.6).
+- DPIA → [dpia.md](dpia.md) (GDPR Art. 35).
+- Threat model → [threat-model.md](threat-model.md) (CRA, ISO 27001 A.12.6).
+- Accessibility gap analysis → [accessibility.md](accessibility.md) (WCAG 2.2 / EN 301 549).
+- Incident response plan (NIS2 Art. 21) — still TODO.

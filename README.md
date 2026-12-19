@@ -64,6 +64,8 @@ Environment:
 - `EGOV_DB` — SQLite database path (default `egov.db`; identities, signed events, operators, sessions).
 - `EGOV_KEY_PASSPHRASE` — passphrase for at-rest encryption of signing keys (Argon2id + AES-256-GCM).
 - `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGIN` — WebAuthn relying party (defaults `localhost` / `http://localhost:3000`).
+- `PAYMENT_PROVIDER` — `mock` (default) | `sepa` (ISO 20022 pain.001 + IBAN validation) | `psd2` (skeleton).
+- `SEPA_CREDITOR_IBAN` / `SEPA_CREDITOR_NAME` — creditor details for the SEPA provider.
 
 API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identity.list`,
 `identity.link`, `event.list`, `event.get`, `event.verify`, `certificate.issue`,

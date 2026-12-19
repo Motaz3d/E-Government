@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use egov_core::application::Application;
 use egov_core::event_log::SignedEvent;
 use egov_core::identity::Identity;
+use egov_core::payment::Payment;
 use egov_core::vc::SignedCredential;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
@@ -217,6 +218,10 @@ async function transitionApplication(id, to) {
   const data = await egovSend('application.transition', { application_id: id, to: to });
   if (data) location.reload();
 }
+async function payFee(applicationId, payerId) {
+  const data = await egovSend('payment.initiate', { payer_id: payerId, amount: 2500, currency: 'EUR', reference: applicationId });
+  if (data) location.reload();
+}
 "#;
 
 fn layout(title: &str, content: Markup) -> Markup {
@@ -237,6 +242,7 @@ fn layout(title: &str, content: Markup) -> Markup {
                         a href="/" { "Overview" }
                         a href="/identities" { "Identities" }
                         a href="/applications" { "Applications" }
+                        a href="/payments" { "Payments" }
                         a href="/events" { "Event log" }
                         a href="/certificates" { "Certificates" }
                         a href="/auth" { "Auth" }
@@ -288,10 +294,14 @@ pub fn home(identities: usize, events: usize, chain_ok: bool) -> Markup {
                 code { "identity.list" } ", " code { "identity.link" } ", "
                 code { "event.list" } ", " code { "event.verify" } ", " code { "event.get" } ", "
                 code { "certificate.issue" } ", " code { "certificate.list" } ", "
-                code { "certificate.verify" } ", " code { "certificate.revoke" } ", "
-                code { "application.submit" } ", " code { "application.transition" } ", "
-                code { "application.get" } ", " code { "application.list" } ", "
-                code { "key.rotate" } "."
+                code { "certificate.verify" } ", " code { "certificate.status_list" } ", "
+                code { "certificate.revoke" } ", " code { "application.submit" } ", "
+                code { "application.transition" } ", " code { "application.get" } ", "
+                code { "application.list" } ", " code { "payment.initiate" } ", "
+                code { "payment.settle" } ", " code { "payment.refund" } ", "
+                code { "payment.get" } ", " code { "payment.list" } ", "
+                code { "totp.enroll" } ", " code { "totp.verify" } ", "
+                code { "notification.send" } ", " code { "key.rotate" } "."
             }
         },
     )
@@ -346,7 +356,7 @@ pub fn applications(applications: &[Application]) -> Markup {
             } @else {
                 table {
                     thead {
-                        tr { th { "Service" } th { "Subject" } th { "Status" } th { "Submitted" } th { "Application id" } th { "Action" } }
+                        tr { th { "Service" } th { "Subject" } th { "Status" } th { "Submitted" } th { "Application id" } th { "Action" } th { "Fee" } }
                     }
                     tbody {
                         @for application in applications {
@@ -367,12 +377,46 @@ pub fn applications(applications: &[Application]) -> Markup {
                                         "—"
                                     }
                                 }
+                                td {
+                                    button type="button" onclick=(format!("payFee('{}', '{}')", application.id, application.subject)) { "Pay fee" }
+                                }
                             }
                         }
                     }
                 }
             }
             script { (PreEscaped(APPLICATIONS_JS)) }
+        },
+    )
+}
+
+pub fn payments(payments: &[Payment]) -> Markup {
+    layout(
+        "Payments",
+        html! {
+            h1 { "Payments" }
+            p.lead { "Payment state is projected from the signed event log." }
+            @if payments.is_empty() {
+                p.empty { "No payments yet." }
+            } @else {
+                table {
+                    thead {
+                        tr { th { "Payer" } th { "Amount" } th { "Status" } th { "Reference" } th { "Provider" } th { "Payment id" } }
+                    }
+                    tbody {
+                        @for payment in payments {
+                            tr {
+                                td.mono { (payment.payer) }
+                                td { (payment.amount) " " (payment.currency) }
+                                td { (payment.status.as_str()) }
+                                td.mono { (payment.reference.as_deref().unwrap_or("—")) }
+                                td.mono { (payment.provider_ref.as_deref().unwrap_or("—")) }
+                                td.mono { (payment.id) }
+                            }
+                        }
+                    }
+                }
+            }
         },
     )
 }

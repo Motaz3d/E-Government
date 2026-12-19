@@ -1003,3 +1003,40 @@ async fn payment_lifecycle_initiate_settle_refund() {
     assert_eq!(envelope.payload["payment"]["status"], "refunded");
     assert_eq!(envelope.payload["payment"]["amount"], 2500);
 }
+
+#[tokio::test]
+async fn payments_page_renders() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let initiate = RequestEnvelope::new(
+        actor(),
+        "payment.initiate",
+        serde_json::json!({ "payer_id": IdentityId::derive("LU-1990-0001"), "amount": 5000, "currency": "EUR", "reference": "app-1" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &initiate, &token))
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(Request::get("/payments").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_string(response).await;
+    assert!(html.contains("authorized"));
+    assert!(html.contains("EUR"));
+    assert!(html.contains("app-1"));
+}

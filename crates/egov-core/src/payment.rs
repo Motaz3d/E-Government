@@ -2,8 +2,8 @@
 //!
 //! Payment state is projected from the signed event log
 //! (`payment.initiated → authorized → settled`, with `failed`/`refunded`).
-//! A [`PaymentProvider`] abstracts the PSP; a mock provider is the default,
-//! to be replaced by SEPA Instant / PSD2 adapters.
+//! A [`PaymentProvider`] abstracts the PSP; the default is a mock, with a SEPA
+//! Instant (ISO 20022 pain.001) provider and a PSD2 skeleton available.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -163,15 +163,64 @@ impl Payment {
     }
 }
 
-/// PSP abstraction (mock now; SEPA Instant / PSD2 later).
+/// A payment authorization request passed to a [`PaymentProvider`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaymentRequest {
+    pub amount_minor: i64,
+    pub currency: String,
+    pub reference: Option<String>,
+    pub payer_iban: Option<String>,
+}
+
+/// PSP abstraction (mock now; SEPA Instant / PSD2 adapters).
 pub trait PaymentProvider: Send + Sync {
     /// Authorize a payment and return a provider reference on success.
-    fn authorize(
-        &self,
-        amount_minor: i64,
-        currency: &str,
-        reference: &str,
-    ) -> Result<String, String>;
+    fn authorize(&self, request: &PaymentRequest) -> Result<String, String>;
+}
+
+/// Build a minimal SEPA Instant credit-transfer instruction (ISO 20022
+/// `pain.001.001.03`). The payer is the debtor, the platform is the creditor.
+pub fn build_sepa_credit_transfer_xml(
+    msg_id: &str,
+    creditor_name: &str,
+    creditor_iban: &str,
+    payer_iban: &str,
+    amount_minor: i64,
+    currency: &str,
+    reference: &str,
+) -> String {
+    let created = Utc::now().to_rfc3339();
+    let requested = Utc::now().format("%Y-%m-%d");
+    let amount = format!("{:.2}", amount_minor as f64 / 100.0);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pain.001.001.03">
+  <CstmrCdtTrfInitn>
+    <GrpHdr>
+      <MsgId>{msg_id}</MsgId>
+      <CreDtTm>{created}</CreDtTm>
+      <NbOfTxs>1</NbOfTxs>
+      <InitgPty><Nm>{creditor_name}</Nm></InitgPty>
+    </GrpHdr>
+    <PmtInf>
+      <PmtInfId>{msg_id}</PmtInfId>
+      <PmtMtd>TRF</PmtMtd>
+      <NbOfTxs>1</NbOfTxs>
+      <CtrlSum>{amount}</CtrlSum>
+      <ReqdExctnDt>{requested}</ReqdExctnDt>
+      <Dbtr><Nm>Citizen</Nm></Dbtr>
+      <DbtrAcct><Id><IBAN>{payer_iban}</IBAN></Id></DbtrAcct>
+      <ChrgBr>SLEV</ChrgBr>
+      <CdtTrfTxInf>
+        <PmtId><EndToEndId>{reference}</EndToEndId></PmtId>
+        <Amt><InstdAmt Ccy="{currency}">{amount}</InstdAmt></Amt>
+        <Cdtr><Nm>{creditor_name}</Nm></Cdtr>
+        <CdtrAcct><Id><IBAN>{creditor_iban}</IBAN></Id></CdtrAcct>
+      </CdtTrfTxInf>
+    </PmtInf>
+  </CstmrCdtTrfInitn>
+</Document>"#
+    )
 }
 
 #[cfg(test)]
@@ -218,5 +267,22 @@ mod tests {
         assert_eq!(payments[0].amount, 2500);
         assert_eq!(payments[0].status, PaymentStatus::Settled);
         assert_eq!(payments[0].provider_ref.as_deref(), Some("mock-1"));
+    }
+
+    #[test]
+    fn sepa_xml_contains_essential_fields() {
+        let xml = build_sepa_credit_transfer_xml(
+            "sepa-1",
+            "E-Government",
+            "LU280019400644750000",
+            "DE89370400440532013000",
+            2500,
+            "EUR",
+            "app-1",
+        );
+        assert!(xml.contains("<MsgId>sepa-1</MsgId>"));
+        assert!(xml.contains("DE89370400440532013000"));
+        assert!(xml.contains("LU280019400644750000"));
+        assert!(xml.contains("25.00"));
     }
 }
