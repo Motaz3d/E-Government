@@ -64,6 +64,7 @@ pub struct Payment {
     pub amount: i64,
     pub currency: String,
     pub reference: Option<String>,
+    pub idempotency_key: Option<String>,
     pub provider_ref: Option<String>,
     pub status: PaymentStatus,
     pub created_at: DateTime<Utc>,
@@ -106,12 +107,17 @@ impl Payment {
                         .get("reference")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_string);
+                    let idempotency_key = payload
+                        .get("idempotency_key")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string);
                     payments.push(Self {
                         id,
                         payer,
                         amount,
                         currency,
                         reference,
+                        idempotency_key,
                         provider_ref: None,
                         status: PaymentStatus::Initiated,
                         created_at: event.body.recorded_at,
@@ -172,7 +178,7 @@ pub struct PaymentRequest {
     pub payer_iban: Option<String>,
 }
 
-/// PSP abstraction (mock now; SEPA Instant / PSD2 adapters).
+/// PSP abstraction (mock now; SEPA Instant / PSD2 / Stripe adapters).
 pub trait PaymentProvider: Send + Sync {
     /// Authorize a payment and return a provider reference on success.
     fn authorize(&self, request: &PaymentRequest) -> Result<String, String>;
@@ -249,7 +255,7 @@ mod tests {
         log.append(
             "payment.initiated",
             actor.clone(),
-            json!({ "payment_id": id, "payer_id": payer, "amount": 2500, "currency": "EUR" }),
+            json!({ "payment_id": id, "payer_id": payer, "amount": 2500, "currency": "EUR", "idempotency_key": "key-1" }),
         )
         .unwrap();
         log.append(
@@ -267,6 +273,7 @@ mod tests {
         assert_eq!(payments[0].amount, 2500);
         assert_eq!(payments[0].status, PaymentStatus::Settled);
         assert_eq!(payments[0].provider_ref.as_deref(), Some("mock-1"));
+        assert_eq!(payments[0].idempotency_key.as_deref(), Some("key-1"));
     }
 
     #[test]

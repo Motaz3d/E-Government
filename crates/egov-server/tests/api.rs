@@ -1296,3 +1296,188 @@ async fn wallet_disclose_and_verify() {
     let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
     assert_eq!(envelope.payload["verified"], true);
 }
+
+#[tokio::test]
+async fn service_catalogue_register_and_discover() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-agency-1", "display_name": "Agency" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+
+    let register_service = RequestEnvelope::new(
+        actor(),
+        "service.register",
+        serde_json::json!({
+            "owner_id": IdentityId::derive("LU-agency-1"),
+            "name": "tax lookup",
+            "description": "Get tax status",
+            "endpoint": "https://api.gov/tax",
+            "version": "1.0"
+        }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register_service, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert!(envelope.payload["service_id"].is_string());
+
+    let discover = RequestEnvelope::new(
+        actor(),
+        "service.discover",
+        serde_json::json!({ "query": "tax" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &discover))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["services"].as_array().unwrap().len(), 1);
+    assert_eq!(envelope.payload["services"][0]["name"], "tax lookup");
+}
+
+#[tokio::test]
+async fn document_sign_and_verify() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+
+    let sign = RequestEnvelope::new(
+        actor(),
+        "document.sign",
+        serde_json::json!({ "subject_id": IdentityId::derive("LU-1990-0001"), "content": "contract v1" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &sign, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let document_id = envelope.payload["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(envelope.payload["hash"].as_str().unwrap().len(), 64);
+
+    let verify = RequestEnvelope::new(
+        actor(),
+        "document.verify",
+        serde_json::json!({ "document_id": document_id }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["chain_ok"], true);
+    assert_eq!(envelope.payload["document"]["document_id"], document_id);
+}
+
+#[tokio::test]
+async fn payment_idempotency_returns_existing() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+
+    let initiate = RequestEnvelope::new(
+        actor(),
+        "payment.initiate",
+        serde_json::json!({ "payer_id": IdentityId::derive("LU-1990-0001"), "amount": 1000, "currency": "EUR", "idempotency_key": "key-1" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &initiate, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let first_id = envelope.payload["payment_id"].as_str().unwrap().to_string();
+
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &initiate, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["idempotent"], true);
+    assert_eq!(envelope.payload["payment_id"].as_str().unwrap(), first_id);
+
+    let list = RequestEnvelope::new(actor(), "payment.list", serde_json::json!({}));
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &list))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["payments"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn payment_reconcile_summary() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+
+    for amount in [1000_i64, 2500] {
+        let initiate = RequestEnvelope::new(
+            actor(),
+            "payment.initiate",
+            serde_json::json!({ "payer_id": IdentityId::derive("LU-1990-0001"), "amount": amount, "currency": "EUR" }),
+        );
+        let _ = app
+            .clone()
+            .oneshot(post_json_auth("/api/requests", &initiate, &token))
+            .await
+            .unwrap();
+    }
+    let reconcile = RequestEnvelope::new(actor(), "payment.reconcile", serde_json::json!({}));
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &reconcile))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["summary"]["total"], 2);
+    assert_eq!(envelope.payload["summary"]["authorized"], 2);
+}

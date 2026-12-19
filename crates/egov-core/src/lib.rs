@@ -7,6 +7,7 @@
 
 pub mod application;
 pub mod consent;
+pub mod document;
 pub mod envelope;
 pub mod event_log;
 pub mod iban;
@@ -14,4 +15,5 @@ pub mod identity;
 pub mod notify;
 pub mod otp;
 pub mod payment;
+pub mod service;
 pub mod vc;

@@ -14,6 +14,7 @@ use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use egov_core::application::{Application, ApplicationStatus};
 use egov_core::consent::Consent;
+use egov_core::document::SignedDocument;
 use egov_core::envelope::{RequestEnvelope, ResponseEnvelope};
 use egov_core::event_log::{EventLog, LogError};
 use egov_core::identity::{
@@ -24,6 +25,7 @@ use egov_core::otp;
 use egov_core::payment::{
     Payment, PaymentProvider, PaymentRequest, PaymentStatus, build_sepa_credit_transfer_xml,
 };
+use egov_core::service::Service;
 use egov_core::vc::{
     Credential, Disclosure, ISSUER_DID, SignedCredential, SignedDisclosure, SignedStatusList,
     StatusList2021, build_revocation_list,
@@ -1122,6 +1124,27 @@ impl App {
                     .get("iban")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let idempotency_key = request
+                    .payload
+                    .get("idempotency_key")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(key) = idempotency_key.as_deref()
+                    && let Some(existing) = self
+                        .payments()
+                        .into_iter()
+                        .find(|p| p.idempotency_key.as_deref() == Some(key))
+                {
+                    return ResponseEnvelope::ok(
+                        request,
+                        json!({
+                            "payment_id": existing.id,
+                            "status": existing.status,
+                            "provider_ref": existing.provider_ref,
+                            "idempotent": true,
+                        }),
+                    );
+                }
                 let payment_id = Uuid::new_v4();
                 self.append_event(
                     "payment.initiated",
@@ -1132,6 +1155,7 @@ impl App {
                         "amount": amount,
                         "currency": currency,
                         "reference": reference,
+                        "idempotency_key": idempotency_key,
                     }),
                 );
                 let payment_request = PaymentRequest {
@@ -1267,6 +1291,172 @@ impl App {
                     request,
                     json!({ "rotated": true, "issuance_keys": self.issuance_keys.len() }),
                 )
+            }
+            "service.register" => {
+                let Some(owner_raw) = request.payload.get("owner_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.owner_id is required");
+                };
+                let owner = match IdentityId::parse(owner_raw) {
+                    Ok(owner) => owner,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&owner).is_none() {
+                    return ResponseEnvelope::not_found(request, format!("unknown owner {owner}"));
+                }
+                let Some(name) = request.payload.get("name").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.name is required");
+                };
+                let description = request
+                    .payload
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let endpoint = request
+                    .payload
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let version = request
+                    .payload
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("1.0")
+                    .to_string();
+                let service_id = Uuid::new_v4();
+                self.append_event(
+                    "service.registered",
+                    request.actor.clone(),
+                    json!({
+                        "service_id": service_id,
+                        "owner_id": owner,
+                        "name": name,
+                        "description": description,
+                        "endpoint": endpoint,
+                        "version": version,
+                    }),
+                );
+                ResponseEnvelope::ok(request, json!({ "service_id": service_id }))
+            }
+            "service.list" => {
+                let owner = request
+                    .payload
+                    .get("owner_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| IdentityId::parse(raw).ok());
+                let services = match owner {
+                    Some(owner) => Service::project(self.log.events())
+                        .into_iter()
+                        .filter(|s| s.owner == owner)
+                        .collect(),
+                    None => Service::project(self.log.events()),
+                };
+                ResponseEnvelope::ok(request, json!({ "services": services }))
+            }
+            "service.get" => {
+                let Some(id_raw) = request.payload.get("service_id").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.service_id is required");
+                };
+                let service_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid service_id"),
+                };
+                match Service::project(self.log.events())
+                    .into_iter()
+                    .find(|s| s.id == service_id)
+                {
+                    Some(service) => ResponseEnvelope::ok(request, json!({ "service": service })),
+                    None => ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown service {service_id}"),
+                    ),
+                }
+            }
+            "service.discover" => {
+                let query = request
+                    .payload
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_lowercase();
+                let services: Vec<Service> = Service::project(self.log.events())
+                    .into_iter()
+                    .filter(|s| {
+                        query.is_empty()
+                            || s.name.to_lowercase().contains(&query)
+                            || s.description.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                ResponseEnvelope::ok(request, json!({ "services": services }))
+            }
+            "document.sign" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&subject).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown subject {subject}"),
+                    );
+                }
+                let Some(content) = request.payload.get("content").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.content is required");
+                };
+                let hash = SignedDocument::hash_content(content);
+                let document_id = Uuid::new_v4();
+                self.append_event(
+                    "document.signed",
+                    request.actor.clone(),
+                    json!({ "document_id": document_id, "subject_id": subject, "hash": hash }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "document_id": document_id, "hash": hash, "signed_at": Utc::now() }),
+                )
+            }
+            "document.verify" => {
+                let Some(id_raw) = request.payload.get("document_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.document_id is required");
+                };
+                let document_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid document_id"),
+                };
+                match SignedDocument::project(self.log.events())
+                    .into_iter()
+                    .find(|d| d.document_id == document_id)
+                {
+                    Some(document) => ResponseEnvelope::ok(
+                        request,
+                        json!({ "document": document, "chain_ok": self.log.verify().is_ok() }),
+                    ),
+                    None => ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown document {document_id}"),
+                    ),
+                }
+            }
+            "payment.reconcile" => {
+                let payments = self.payments();
+                let summary = json!({
+                    "total": payments.len(),
+                    "initiated": payments.iter().filter(|p| p.status == PaymentStatus::Initiated).count(),
+                    "authorized": payments.iter().filter(|p| p.status == PaymentStatus::Authorized).count(),
+                    "settled": payments.iter().filter(|p| p.status == PaymentStatus::Settled).count(),
+                    "refunded": payments.iter().filter(|p| p.status == PaymentStatus::Refunded).count(),
+                    "failed": payments.iter().filter(|p| p.status == PaymentStatus::Failed).count(),
+                    "settled_minor": payments.iter().filter(|p| p.status == PaymentStatus::Settled).map(|p| p.amount).sum::<i64>(),
+                    "refunded_minor": payments.iter().filter(|p| p.status == PaymentStatus::Refunded).map(|p| p.amount).sum::<i64>(),
+                });
+                ResponseEnvelope::ok(request, json!({ "summary": summary, "payments": payments }))
             }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
@@ -1405,6 +1595,8 @@ fn is_sensitive(action: &str) -> bool {
             | "consent.grant"
             | "consent.revoke"
             | "wallet.disclose"
+            | "service.register"
+            | "document.sign"
             | "totp.enroll"
             | "notification.send"
             | "payment.initiate"

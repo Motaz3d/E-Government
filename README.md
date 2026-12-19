@@ -79,12 +79,14 @@ API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identi
 `application.submit`, `application.transition`, `application.get`, `application.list`,
 `consent.grant`, `consent.revoke`, `consent.get`, `consent.list`, `consent.check`,
 `wallet.list`, `wallet.disclose`, `wallet.verify`,
+`service.register`, `service.list`, `service.get`, `service.discover`,
+`document.sign`, `document.verify`,
 `totp.enroll`, `totp.verify`, `notification.send`, `payment.initiate`, `payment.settle`,
-`payment.refund`, `payment.get`, `payment.list`, `key.rotate`.
+`payment.refund`, `payment.get`, `payment.list`, `payment.reconcile`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
 `certificate.revoke`, `application.submit`, `application.transition`, `consent.grant`,
-`consent.revoke`, `wallet.disclose`, `totp.enroll`,
+`consent.revoke`, `wallet.disclose`, `service.register`, `document.sign`, `totp.enroll`,
 `notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `key.rotate`)
 require an `Authorization: Bearer <session>` header.
 
