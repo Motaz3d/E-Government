@@ -11,6 +11,7 @@ pub mod delegation;
 pub mod document;
 pub mod envelope;
 pub mod event_log;
+pub mod exchange;
 pub mod iban;
 pub mod identity;
 pub mod notify;

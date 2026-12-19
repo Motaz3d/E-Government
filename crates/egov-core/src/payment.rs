@@ -169,6 +169,58 @@ impl Payment {
     }
 }
 
+/// A peer-to-peer value transfer (UPI-like), projected from `transfer.executed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transfer {
+    pub id: Uuid,
+    pub from: IdentityId,
+    pub to: IdentityId,
+    pub amount: i64,
+    pub currency: String,
+    pub executed_at: DateTime<Utc>,
+}
+
+impl Transfer {
+    pub fn project(events: &[SignedEvent]) -> Vec<Self> {
+        events
+            .iter()
+            .filter(|event| event.body.kind == "transfer.executed")
+            .filter_map(|event| {
+                let payload = &event.body.payload;
+                let id = payload
+                    .get("transfer_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|raw| Uuid::parse_str(raw).ok())?;
+                let from = payload
+                    .get("from_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|raw| IdentityId::parse(raw).ok())?;
+                let to = payload
+                    .get("to_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|raw| IdentityId::parse(raw).ok())?;
+                let amount = payload
+                    .get("amount")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let currency = payload
+                    .get("currency")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("EUR")
+                    .to_string();
+                Some(Self {
+                    id,
+                    from,
+                    to,
+                    amount,
+                    currency,
+                    executed_at: event.body.recorded_at,
+                })
+            })
+            .collect()
+    }
+}
+
 /// A payment authorization request passed to a [`PaymentProvider`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaymentRequest {

@@ -82,19 +82,20 @@ API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identi
 `consent.grant`, `consent.revoke`, `consent.get`, `consent.list`, `consent.check`,
 `wallet.list`, `wallet.disclose`, `wallet.verify`,
 `service.register`, `service.list`, `service.get`, `service.discover`,
-`document.sign`, `document.verify`, `document.timestamp`, `document.verify_timestamp`, `document.rfc3161`,
-`data.exchange`, `delegation.grant`, `delegation.revoke`, `delegation.list`, `delegation.check`,
+`document.sign`, `document.sign_self`, `document.verify`, `document.timestamp`, `document.verify_timestamp`, `document.rfc3161`,
+`data.exchange`, `data.verify`, `key.enroll`, `delegation.grant`, `delegation.revoke`, `delegation.list`, `delegation.check`,
 `lifeevent.birth`, `lifeevent.marriage`, `lifeevent.relocation`, `lifeevent.death`,
 `lifeevent.retirement`, `lifeevent.tax_year`,
 `totp.enroll`, `totp.verify`, `notification.send`, `payment.initiate`, `payment.settle`,
-`payment.refund`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`.
+`payment.refund`, `payment.transfer`, `transfer.list`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
 `certificate.revoke`, `application.submit`, `application.transition`, `consent.grant`,
-`consent.revoke`, `wallet.disclose`, `service.register`, `document.sign`, `document.rfc3161`,
+`consent.revoke`, `wallet.disclose`, `service.register`, `document.sign`, `document.sign_self`,
+`document.rfc3161`, `key.enroll`,
 `delegation.grant`, `delegation.revoke`, `lifeevent.birth`, `lifeevent.marriage`,
 `lifeevent.relocation`, `lifeevent.death`, `lifeevent.retirement`, `lifeevent.tax_year`, `totp.enroll`,
-`notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `key.rotate`)
+`notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `payment.transfer`, `key.rotate`)
 require an `Authorization: Bearer <session>` header.
 
 Web UI: `/applications` has a submit form and per-row workflow buttons (uses the session
