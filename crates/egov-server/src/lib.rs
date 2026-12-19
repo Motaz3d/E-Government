@@ -1306,3 +1306,22 @@ async fn submit_request(
     let response = state.with(|app| app.handle_with_auth(&request, token.as_deref()));
     Json(response)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stripe_provider_requires_a_key() {
+        let provider = StripeProvider {
+            secret_key: String::new(),
+        };
+        let request = PaymentRequest {
+            amount_minor: 100,
+            currency: "eur".to_string(),
+            reference: None,
+            payer_iban: None,
+        };
+        assert!(provider.authorize(&request).is_err());
+    }
+}

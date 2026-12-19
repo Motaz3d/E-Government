@@ -95,7 +95,7 @@ SEPA Instant / PSD2 next), **TOTP** (RFC 6238) and **notifications** (SMS/email/
 
 SBOM: CI generates CycloneDX JSON (`cargo cyclonedx`) and uploads it as an artifact.
 
-Docs: [compliance mapping](docs/compliance.md) · [funding dossier](docs/funding.md).
+Docs: [compliance](docs/compliance.md) · [funding](docs/funding.md) · [payment runbook](docs/payment-runbook.md) · [audit readiness](docs/audit-readiness.md).
 
 Passkey auth (`/auth` page): `POST /auth/register/start`, `POST /auth/register/finish/{username}`,
 `POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`.
