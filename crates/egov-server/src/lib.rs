@@ -166,6 +166,52 @@ impl PaymentProvider for Psd2Provider {
     }
 }
 
+/// Stripe provider: creates a PaymentIntent against Stripe's API (works in test
+/// mode with `STRIPE_SECRET_KEY`). Ready to use once a key is provided.
+struct StripeProvider {
+    secret_key: String,
+}
+
+impl StripeProvider {
+    fn from_env() -> Self {
+        Self {
+            secret_key: std::env::var("STRIPE_SECRET_KEY").unwrap_or_default(),
+        }
+    }
+}
+
+impl PaymentProvider for StripeProvider {
+    fn authorize(&self, request: &PaymentRequest) -> Result<String, String> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        if !self.secret_key.starts_with("sk_") {
+            return Err("Stripe provider not configured: set STRIPE_SECRET_KEY".to_string());
+        }
+        let amount = request.amount_minor.to_string();
+        let currency = request.currency.clone();
+        let auth = format!("Basic {}", STANDARD.encode(format!("{}:", self.secret_key)));
+        let response = ureq::post("https://api.stripe.com/v1/payment_intents")
+            .set("Authorization", &auth)
+            .send_form(&[
+                ("amount", amount.as_str()),
+                ("currency", currency.as_str()),
+                ("automatic_payment_methods[enabled]", "true"),
+            ])
+            .map_err(|err| format!("Stripe transport error: {err}"))?;
+        if response.status() >= 400 {
+            return Err(format!("Stripe rejected payment: {}", response.status()));
+        }
+        let body_text = response.into_string().map_err(|err| err.to_string())?;
+        let body: Value = serde_json::from_str(&body_text).map_err(|err| err.to_string())?;
+        Ok(body
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("stripe-unknown")
+            .to_string())
+    }
+}
+
 fn payment_provider() -> Box<dyn PaymentProvider> {
     match std::env::var("PAYMENT_PROVIDER")
         .as_deref()
@@ -173,6 +219,7 @@ fn payment_provider() -> Box<dyn PaymentProvider> {
     {
         "sepa" => Box::new(SepaProvider::from_env()),
         "psd2" => Box::new(Psd2Provider),
+        "stripe" => Box::new(StripeProvider::from_env()),
         _ => Box::new(MockPaymentProvider),
     }
 }

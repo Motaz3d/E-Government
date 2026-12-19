@@ -64,11 +64,14 @@ Environment:
 - `EGOV_DB` — SQLite database path (default `egov.db`; identities, signed events, operators, sessions).
 - `EGOV_KEY_PASSPHRASE` — passphrase for at-rest encryption of signing keys (Argon2id + AES-256-GCM).
 - `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGIN` — WebAuthn relying party (defaults `localhost` / `http://localhost:3000`).
-- `PAYMENT_PROVIDER` — `mock` (default) | `sepa` (ISO 20022 pain.001 + IBAN validation) | `psd2` (skeleton).
+- `PAYMENT_PROVIDER` — `mock` (default) | `sepa` (ISO 20022 pain.001 + IBAN validation) | `psd2` (skeleton) | `stripe` (PaymentIntent, test mode).
 - `SEPA_CREDITOR_IBAN` / `SEPA_CREDITOR_NAME` — creditor details for the SEPA provider.
 - `SEPA_GATEWAY_URL` — optional gateway endpoint to submit the pain.001 XML.
+- `STRIPE_SECRET_KEY` — Stripe test-mode key for `PAYMENT_PROVIDER=stripe`.
 - `PSP_WEBHOOK_SECRET` — shared HMAC secret for signed PSP webhooks (`POST /payments/webhook`).
-- `RATE_LIMIT` / `RATE_LIMIT_WINDOW_SECS` — per-IP request rate limit (defaults 100 / 60s), applied in `main.rs`.
+- `RATE_LIMIT` / `RATE_LIMIT_WINDOW_SECS` — per-IP default request rate limit (defaults 200 / 60s).
+- `RATE_LIMIT_AUTH` / `RATE_LIMIT_API` / `RATE_LIMIT_WEBHOOK` — per-endpoint overrides (defaults 10 / 60 / 1000).
+- Request body limit: 1 MB (`DefaultBodyLimit`).
 
 API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identity.list`,
 `identity.link`, `event.list`, `event.get`, `event.verify`, `certificate.issue`,
