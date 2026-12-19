@@ -1,0 +1,32 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//E-Government//Work Plan//EN
+CALSCALE:GREGORIAN
+BEGIN:VEVENT
+UID:egov-build-2026@local
+DTSTAMP:20261219T160000Z
+DTSTART;TZID=Europe/Luxembourg:20261221T180000
+DTEND;TZID=Europe/Luxembourg:20261221T193000
+RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR
+SUMMARY:E-Gov — Build Session (Rust SSR)
+DESCRIPTION:Work on the open-source e-government platform. Commit and push to GitHub at the end.
+END:VEVENT
+BEGIN:VEVENT
+UID:egov-light-2026@local
+DTSTAMP:20261219T160000Z
+DTSTART;TZID=Europe/Luxembourg:20261222T180000
+DTEND;TZID=Europe/Luxembourg:20261222T183000
+RRULE:FREQ=WEEKLY;BYDAY=TU,TH,SA
+SUMMARY:E-Gov — Light Session (read/review/task)
+DESCRIPTION:Read, review, or do a small task. Commit and push.
+END:VEVENT
+BEGIN:VEVENT
+UID:egov-review-2026@local
+DTSTAMP:20261219T160000Z
+DTSTART;TZID=Europe/Luxembourg:20261220T180000
+DTEND;TZID=Europe/Luxembourg:20261220T184500
+RRULE:FREQ=WEEKLY;BYDAY=SU
+SUMMARY:E-Gov — Weekly Review and Commit
+DESCRIPTION:Update roadmap, commit, push, plan next week.
+END:VEVENT
+END:VCALENDAR

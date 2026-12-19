@@ -1,0 +1,51 @@
+# E-Government — Open Sovereign Platform
+
+**Mission:** An integrated, open-source software platform for e-government — compliant with the highest governance and security standards.
+
+## Core principles
+- Everything is a request/response (Unix philosophy applied to government).
+- Identity is the primary key (the identity core).
+- Every transaction is a signed, append-only event (audit by construction).
+- Memory-safe by design — Rust.
+- Compliance by design — eIDAS 2.0, W3C DID/VC, FIDO2, ISO 27001, CRA, NIS2, DORA, AI Act, WCAG 2.2 / EN 301 549, GDPR.
+
+## Stack
+- Rust (axum) + SSR (Maud/Askama) + HTMX; minimal TypeScript.
+- Core: identity + request/response protocol + signed event log.
+- Modules: identity/civil registry, offices/admin, students & certificates (Verifiable Credentials), hardware/procurement, workflows.
+
+## Working cadence (spaced across days)
+- **Mon / Wed / Fri** — Build session (90 min, 18:00).
+- **Tue / Thu / Sat** — Light session (30 min, 18:00): read, review, small task.
+- **Sun** — Weekly review (45 min, 18:00): update roadmap, commit, plan.
+- Rule: never end a session without a **commit + push**.
+- Import `e-gov-plan.ics` into Google Calendar (Settings → Import & export → Import).
+
+## GitHub workflow (from terminal)
+```bash
+cd ~/Documents/work/E-Government
+git add -A
+git commit -m "session: <what I did>"
+git push
+# First time only:
+# git remote add origin <REPO_URL>
+# git push -u origin main
+```
+
+## AI workflow
+- Now: **DeepSeek** (terminal CLI).
+- Later: upgrade when funding arrives.
+- Principle: **comparison always** — compare model outputs (Opus / Kimi / DeepSeek) on the same file to choose language, engineering, and provider.
+
+## First 90 days (adjust as we go)
+- **Weeks 1–2:** foundation — repo, axum + SSR skeleton, identity stub, request/response envelope.
+- **Weeks 3–4:** signed event log + audit + first module POC (certificates as VC or office docs).
+- **Weeks 5–8:** second module + tests + CI + SBOM.
+- **Weeks 9–12:** compliance mapping + docs + funding dossier.
+
+## Work from terminal
+```bash
+cd ~/Documents/work/E-Government
+deepseek
+```
+Read this file first, pick today's task, commit + push when done.
