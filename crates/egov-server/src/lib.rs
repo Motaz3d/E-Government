@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
+use axum::http::{HeaderMap, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
@@ -124,10 +125,24 @@ impl App {
         Ok(identity)
     }
 
-    /// Handle a request envelope and produce its correlated response,
-    /// recording an audit event for every request.
+    /// Handle a request envelope without a session (no sensitive actions allowed).
     pub fn handle(&mut self, request: &RequestEnvelope) -> ResponseEnvelope {
-        let response = self.dispatch(request);
+        self.handle_with_auth(request, None)
+    }
+
+    /// Handle a request envelope, enforcing a valid session for sensitive actions.
+    pub fn handle_with_auth(
+        &mut self,
+        request: &RequestEnvelope,
+        session: Option<&str>,
+    ) -> ResponseEnvelope {
+        let authorized = !is_sensitive(&request.action)
+            || session.is_some_and(|token| self.auth.session(token).is_some());
+        let response = if authorized {
+            self.dispatch(request)
+        } else {
+            ResponseEnvelope::unauthorized(request)
+        };
         self.append_event(
             "audit.request",
             request.actor.clone(),
@@ -253,6 +268,21 @@ impl App {
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
     }
+
+    /// Collect all issued credentials (from `certificate.issued` events).
+    pub fn issued_credentials(&self) -> Vec<SignedCredential> {
+        self.log
+            .events()
+            .iter()
+            .filter(|event| event.body.kind == "certificate.issued")
+            .filter_map(|event| event.body.payload.get("credential"))
+            .filter_map(|value| serde_json::from_value(value.clone()).ok())
+            .collect()
+    }
+}
+
+fn is_sensitive(action: &str) -> bool {
+    matches!(action, "identity.register" | "certificate.issue")
 }
 
 impl AppState {
@@ -262,6 +292,11 @@ impl AppState {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AppError> {
         Ok(Self(Arc::new(Mutex::new(App::open(path)?))))
+    }
+
+    /// Grant a session token for a username (used by tests and future admin flows).
+    pub fn grant_session(&self, username: impl Into<String>) -> String {
+        self.with(|app| app.auth.grant_session(username))
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut App) -> T) -> T {
@@ -286,6 +321,7 @@ pub fn router(state: AppState) -> Router {
         .route("/identities", get(identities_page).post(create_identity))
         .route("/events", get(events_page))
         .route("/events/table", get(events_table_fragment))
+        .route("/certificates", get(certificates_page))
         .route("/auth", get(auth_page))
         .route("/auth/register/start", post(auth::register_start))
         .route(
@@ -302,6 +338,13 @@ pub fn router(state: AppState) -> Router {
 
 fn page(markup: Markup) -> Html<String> {
     Html(markup.into_string())
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
 }
 
 async fn home(State(state): State<AppState>) -> Html<String> {
@@ -351,6 +394,11 @@ async fn events_table_fragment(State(state): State<AppState>) -> Html<String> {
     page(templates::events_table(&events, chain_ok))
 }
 
+async fn certificates_page(State(state): State<AppState>) -> Html<String> {
+    let credentials = state.with(|app| app.issued_credentials());
+    page(templates::certificates(&credentials))
+}
+
 async fn auth_page() -> Html<String> {
     page(templates::auth_page())
 }
@@ -373,8 +421,10 @@ async fn healthz(State(state): State<AppState>) -> Json<Value> {
 
 async fn submit_request(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<RequestEnvelope>,
 ) -> Json<ResponseEnvelope> {
-    let response = state.with(|app| app.handle(&request));
+    let token = bearer_token(&headers).map(str::to_string);
+    let response = state.with(|app| app.handle_with_auth(&request, token.as_deref()));
     Json(response)
 }

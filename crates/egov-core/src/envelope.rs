@@ -39,6 +39,7 @@ pub enum Status {
     Ok,
     Rejected,
     NotFound,
+    Unauthorized,
     Error,
 }
 
@@ -72,6 +73,14 @@ impl ResponseEnvelope {
         )
     }
 
+    pub fn unauthorized(request: &RequestEnvelope) -> Self {
+        Self::new(
+            request.id,
+            Status::Unauthorized,
+            serde_json::json!({ "reason": "a valid session is required for this action" }),
+        )
+    }
+
     fn new(request_id: RequestId, status: Status, payload: Value) -> Self {
         Self {
             request_id,
@@ -102,5 +111,15 @@ mod tests {
         let json = serde_json::to_string(&request).unwrap();
         let back: RequestEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(back, request);
+    }
+
+    #[test]
+    fn unauthorized_status_serializes() {
+        let actor = IdentityId::derive("LU-1990-0001");
+        let request = RequestEnvelope::new(actor, "identity.register", serde_json::json!({}));
+        let response = ResponseEnvelope::unauthorized(&request);
+        assert_eq!(response.status, Status::Unauthorized);
+        let json = serde_json::to_string(&response).unwrap();
+        assert!(json.contains("\"status\":\"unauthorized\""));
     }
 }

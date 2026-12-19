@@ -169,6 +169,13 @@ impl AuthState {
     pub fn session(&self, token: &str) -> Option<&str> {
         self.sessions.get(token).map(String::as_str)
     }
+
+    /// Grant a session token for a username (used by tests and future admin flows).
+    pub(crate) fn grant_session(&mut self, username: impl Into<String>) -> String {
+        let token = Uuid::new_v4().to_string();
+        self.sessions.insert(token.clone(), username.into());
+        token
+    }
 }
 
 impl Default for AuthState {

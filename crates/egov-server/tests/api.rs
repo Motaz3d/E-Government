@@ -20,8 +20,22 @@ fn post_json(uri: &str, body: &impl serde::Serialize) -> Request<Body> {
         .unwrap()
 }
 
+fn post_json_auth(uri: &str, body: &impl serde::Serialize, token: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
 fn actor() -> IdentityId {
     IdentityId::derive("LU-operator-1")
+}
+
+fn session(state: &AppState) -> String {
+    state.grant_session("operator1")
 }
 
 #[tokio::test]
@@ -40,8 +54,26 @@ async fn healthz_reports_empty_platform() {
 }
 
 #[tokio::test]
-async fn api_register_then_get_identity() {
+async fn api_sensitive_action_requires_auth() {
     let app = router(AppState::new());
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let response = app
+        .oneshot(post_json("/api/requests", &register))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Unauthorized);
+}
+
+#[tokio::test]
+async fn api_register_then_get_identity() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
 
     let register = RequestEnvelope::new(
         actor(),
@@ -50,7 +82,7 @@ async fn api_register_then_get_identity() {
     );
     let response = app
         .clone()
-        .oneshot(post_json("/api/requests", &register))
+        .oneshot(post_json_auth("/api/requests", &register, &token))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -71,7 +103,9 @@ async fn api_register_then_get_identity() {
 
 #[tokio::test]
 async fn api_rejects_duplicate_and_unknown() {
-    let app = router(AppState::new());
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
     let register = RequestEnvelope::new(
         actor(),
         "identity.register",
@@ -79,7 +113,7 @@ async fn api_rejects_duplicate_and_unknown() {
     );
     let _ = app
         .clone()
-        .oneshot(post_json("/api/requests", &register))
+        .oneshot(post_json_auth("/api/requests", &register, &token))
         .await
         .unwrap();
 
@@ -90,7 +124,7 @@ async fn api_rejects_duplicate_and_unknown() {
     );
     let response = app
         .clone()
-        .oneshot(post_json("/api/requests", &duplicate))
+        .oneshot(post_json_auth("/api/requests", &duplicate, &token))
         .await
         .unwrap();
     let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
@@ -168,7 +202,9 @@ async fn event_verify_reports_chain_ok() {
 
 #[tokio::test]
 async fn certificate_issue_list_and_verify() {
-    let app = router(AppState::new());
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
     let register = RequestEnvelope::new(
         actor(),
         "identity.register",
@@ -176,7 +212,7 @@ async fn certificate_issue_list_and_verify() {
     );
     let _ = app
         .clone()
-        .oneshot(post_json("/api/requests", &register))
+        .oneshot(post_json_auth("/api/requests", &register, &token))
         .await
         .unwrap();
     let subject = IdentityId::derive("LU-1990-0001");
@@ -192,7 +228,7 @@ async fn certificate_issue_list_and_verify() {
     );
     let response = app
         .clone()
-        .oneshot(post_json("/api/requests", &issue))
+        .oneshot(post_json_auth("/api/requests", &issue, &token))
         .await
         .unwrap();
     let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
@@ -223,13 +259,10 @@ async fn certificate_issue_list_and_verify() {
 }
 
 #[tokio::test]
-async fn persistence_survives_restart() {
-    let db = std::env::temp_dir().join(format!("egov-persist-{}.db", std::process::id()));
-    for suffix in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
-    }
-
-    let app = router(AppState::open(&db).unwrap());
+async fn certificates_page_renders_issued_credential() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
     let register = RequestEnvelope::new(
         actor(),
         "identity.register",
@@ -237,7 +270,53 @@ async fn persistence_survives_restart() {
     );
     let _ = app
         .clone()
-        .oneshot(post_json("/api/requests", &register))
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let issue = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({
+            "subject_id": IdentityId::derive("LU-1990-0001"),
+            "type": "EducationalCertificate",
+            "claims": { "degree": "BSc" }
+        }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &issue, &token))
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(Request::get("/certificates").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_string(response).await;
+    assert!(html.contains("EducationalCertificate"));
+    assert!(html.contains("did:egov:"));
+    assert!(html.contains("Ed25519Signature2020"));
+}
+
+#[tokio::test]
+async fn persistence_survives_restart() {
+    let db = std::env::temp_dir().join(format!("egov-persist-{}.db", std::process::id()));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+
+    let state = AppState::open(&db).unwrap();
+    let token = state.grant_session("operator1");
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
         .await
         .unwrap();
     drop(app);

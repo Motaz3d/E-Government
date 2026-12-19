@@ -2,6 +2,7 @@
 
 use egov_core::event_log::SignedEvent;
 use egov_core::identity::Identity;
+use egov_core::vc::SignedCredential;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
 const CSS: &str = r#"
@@ -195,6 +196,7 @@ fn layout(title: &str, content: Markup) -> Markup {
                         a href="/" { "Overview" }
                         a href="/identities" { "Identities" }
                         a href="/events" { "Event log" }
+                        a href="/certificates" { "Certificates" }
                         a href="/auth" { "Auth" }
                     }
                 }
@@ -334,6 +336,36 @@ fn events_table_inner(events: &[SignedEvent], chain_ok: bool) -> Markup {
             }
         }
     }
+}
+
+pub fn certificates(credentials: &[SignedCredential]) -> Markup {
+    layout(
+        "Certificates",
+        html! {
+            h1 { "Issued certificates (Verifiable Credentials)" }
+            p.lead { "Signed with the platform Ed25519 key; each credential is individually verifiable." }
+            @if credentials.is_empty() {
+                p.empty { "No certificates issued yet." }
+            } @else {
+                table {
+                    thead {
+                        tr { th { "Type" } th { "Subject" } th { "Issued" } th { "Credential id" } th { "Proof" } }
+                    }
+                    tbody {
+                        @for credential in credentials {
+                            tr {
+                                td { (credential.credential.types.get(1).cloned().unwrap_or_default()) }
+                                td.mono { (credential.credential.subject) }
+                                td { (credential.credential.issuance_date.format("%Y-%m-%d %H:%M UTC")) }
+                                td.mono { (credential.credential.id) }
+                                td.mono { (credential.proof.proof_type) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
 }
 
 pub fn auth_page() -> Markup {
