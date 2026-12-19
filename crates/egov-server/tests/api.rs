@@ -1040,3 +1040,106 @@ async fn payments_page_renders() {
     assert!(html.contains("EUR"));
     assert!(html.contains("app-1"));
 }
+
+#[tokio::test]
+async fn payment_webhook_settles_with_valid_signature() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let initiate = RequestEnvelope::new(
+        actor(),
+        "payment.initiate",
+        serde_json::json!({ "payer_id": IdentityId::derive("LU-1990-0001"), "amount": 1000, "currency": "EUR" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &initiate, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let payment_id = envelope.payload["payment_id"].as_str().unwrap().to_string();
+
+    let secret = "egov-dev-webhook-secret-change-me";
+    let body = serde_json::json!({ "payment_id": payment_id, "status": "settled", "provider_ref": "psp-1" })
+        .to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    let signature = hex::encode(mac.finalize().into_bytes());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/payments/webhook")
+                .header("content-type", "application/json")
+                .header("x-signature", signature)
+                .body(Body::from(body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let get = RequestEnvelope::new(
+        actor(),
+        "payment.get",
+        serde_json::json!({ "payment_id": payment_id }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &get))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["payment"]["status"], "settled");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/payments/webhook")
+                .header("content-type", "application/json")
+                .header("x-signature", "deadbeef")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn pages_include_accessibility_attributes() {
+    let app = router(AppState::new());
+    let response = app
+        .clone()
+        .oneshot(Request::get("/auth").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = body_string(response).await;
+    assert!(html.contains("aria-live=\"polite\""));
+    assert!(html.contains(":focus-visible"));
+    assert!(html.contains("noscript"));
+
+    let response = app
+        .oneshot(Request::get("/applications").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = body_string(response).await;
+    assert!(html.contains("aria-live=\"polite\""));
+    assert!(html.contains("noscript"));
+}

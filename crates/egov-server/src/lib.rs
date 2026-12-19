@@ -36,6 +36,7 @@ pub mod auth;
 pub mod key;
 pub mod storage;
 pub mod templates;
+pub mod webhook;
 
 use crate::auth::AuthState;
 use crate::storage::{Database, SqliteIdentityStore};
@@ -97,7 +98,7 @@ impl PaymentProvider for MockPaymentProvider {
 }
 
 /// SEPA Instant provider: validates IBANs and produces an ISO 20022 `pain.001`
-/// credit-transfer instruction. Submit the XML to a bank/PSP gateway in production.
+/// credit-transfer instruction, submitting it to `SEPA_GATEWAY_URL` when set.
 struct SepaProvider {
     creditor_iban: String,
     creditor_name: String,
@@ -135,7 +136,23 @@ impl PaymentProvider for SepaProvider {
             &request.currency,
             request.reference.as_deref().unwrap_or(""),
         );
-        tracing::info!(bytes = xml.len(), "SEPA pain.001 instruction generated");
+        if let Ok(gateway_url) = std::env::var("SEPA_GATEWAY_URL") {
+            let response = ureq::post(&gateway_url)
+                .set("Content-Type", "application/xml")
+                .send_string(&xml)
+                .map_err(|err| format!("SEPA gateway transport error: {err}"))?;
+            if response.status() >= 400 {
+                return Err(format!(
+                    "SEPA gateway rejected payment: {}",
+                    response.status()
+                ));
+            }
+        } else {
+            tracing::info!(
+                bytes = xml.len(),
+                "SEPA pain.001 generated (no SEPA_GATEWAY_URL configured)"
+            );
+        }
         Ok(msg_id)
     }
 }
@@ -938,6 +955,43 @@ impl App {
         }
     }
 
+    /// Apply a verified PSP webhook callback: settle or fail a payment.
+    pub fn apply_webhook(
+        &mut self,
+        payment_id: Uuid,
+        status: &str,
+        provider_ref: Option<String>,
+    ) -> Result<(), String> {
+        let Some(payment) = self.payments().into_iter().find(|p| p.id == payment_id) else {
+            return Err(format!("unknown payment {payment_id}"));
+        };
+        let actor = payment.payer.clone();
+        match status {
+            "settled" => {
+                if !payment.status.can_transition_to(PaymentStatus::Settled) {
+                    return Err(format!(
+                        "cannot settle a {} payment",
+                        payment.status.as_str()
+                    ));
+                }
+                self.append_event(
+                    "payment.settled",
+                    actor,
+                    json!({ "payment_id": payment_id, "provider_ref": provider_ref }),
+                );
+                Ok(())
+            }
+            "failed" => {
+                if !payment.status.can_transition_to(PaymentStatus::Failed) {
+                    return Err(format!("cannot fail a {} payment", payment.status.as_str()));
+                }
+                self.append_event("payment.failed", actor, json!({ "payment_id": payment_id }));
+                Ok(())
+            }
+            other => Err(format!("unknown webhook status: {other}")),
+        }
+    }
+
     /// Collect all issued credentials (from `certificate.issued` events).
     pub fn issued_credentials(&self) -> Vec<SignedCredential> {
         self.log
@@ -1077,6 +1131,7 @@ pub fn router(state: AppState) -> Router {
         .route("/identities", get(identities_page).post(create_identity))
         .route("/applications", get(applications_page))
         .route("/payments", get(payments_page))
+        .route("/payments/webhook", post(webhook::webhook))
         .route("/events", get(events_page))
         .route("/events/table", get(events_table_fragment))
         .route("/certificates", get(certificates_page))

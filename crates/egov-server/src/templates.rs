@@ -86,6 +86,10 @@ button {
   cursor: pointer;
 }
 button:hover { filter: brightness(1.08); }
+a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 pre {
   background: #101418;
   color: #e6edf3;
@@ -350,7 +354,7 @@ pub fn applications(applications: &[Application]) -> Markup {
                 label { "Service" input type="text" id="app-service" placeholder="residence"; }
                 button type="button" onclick="submitApplication()" { "Submit application" }
             }
-            p id="app-status" {}
+            p id="app-status" aria-live="polite" {}
             @if applications.is_empty() {
                 p.empty { "No applications submitted yet." }
             } @else {
@@ -385,6 +389,7 @@ pub fn applications(applications: &[Application]) -> Markup {
                     }
                 }
             }
+            noscript { p { "JavaScript is required to submit and act on applications." } }
             script { (PreEscaped(APPLICATIONS_JS)) }
         },
     )
@@ -532,8 +537,9 @@ pub fn auth_page() -> Markup {
                     button type="button" onclick="loginPasskey()" { "Sign in with passkey" }
                 }
             }
-            p id="auth-status" {}
+            p id="auth-status" aria-live="polite" {}
             pre id="auth-result" {}
+            noscript { p { "JavaScript is required for passkey authentication." } }
             script { (PreEscaped(AUTH_JS)) }
         },
     )

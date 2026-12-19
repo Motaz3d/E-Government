@@ -47,4 +47,4 @@ targets. This is a living document; each row is traceable to code.
 - DPIA → [dpia.md](dpia.md) (GDPR Art. 35).
 - Threat model → [threat-model.md](threat-model.md) (CRA, ISO 27001 A.12.6).
 - Accessibility gap analysis → [accessibility.md](accessibility.md) (WCAG 2.2 / EN 301 549).
-- Incident response plan (NIS2 Art. 21) — still TODO.
+- Incident response plan → [incident-response.md](incident-response.md) (NIS2 Art. 21).
