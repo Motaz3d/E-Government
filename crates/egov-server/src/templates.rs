@@ -51,6 +51,10 @@ p.lead { color: var(--muted); margin-top: 0; }
 }
 .card .label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; }
 .card .value { font-size: 1.6rem; font-weight: 600; margin-top: 0.2rem; }
+.card h2 { margin-top: 0; }
+.card label { display: block; margin-top: 0.6rem; font-size: 0.85rem; color: var(--muted); }
+.card input { margin-top: 0.25rem; width: 100%; }
+.card button { margin-top: 0.9rem; }
 .ok { color: var(--ok); }
 .bad { color: var(--bad); }
 table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
@@ -86,6 +90,91 @@ pre {
   font-size: 0.82rem;
 }
 .empty { color: var(--muted); font-style: italic; }
+#auth-status { margin-top: 1rem; font-weight: 600; }
+"#;
+
+const AUTH_JS: &str = r#"
+function b64urlToBuf(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4));
+  const bin = atob(s + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+function bufToB64url(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function setStatus(msg, data) {
+  document.getElementById('auth-status').textContent = msg;
+  document.getElementById('auth-result').textContent = data ? JSON.stringify(data, null, 2) : '';
+}
+async function registerPasskey() {
+  const username = document.getElementById('reg-username').value.trim();
+  const display_name = document.getElementById('reg-display').value.trim() || username;
+  if (!username) { setStatus('Enter a username'); return; }
+  try {
+    const start = await fetch('/auth/register/start', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ username, display_name })
+    });
+    const ccr = await start.json();
+    if (!start.ok) { setStatus('Registration start failed', ccr); return; }
+    const pk = ccr.publicKey;
+    pk.challenge = b64urlToBuf(pk.challenge);
+    pk.user.id = b64urlToBuf(pk.user.id);
+    if (pk.excludeCredentials) pk.excludeCredentials = pk.excludeCredentials.map(c => ({ ...c, id: b64urlToBuf(c.id) }));
+    const cred = await navigator.credentials.create({ publicKey: pk });
+    const payload = {
+      id: cred.id,
+      rawId: bufToB64url(cred.rawId),
+      type: cred.type,
+      response: {
+        clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+        attestationObject: bufToB64url(cred.response.attestationObject)
+      }
+    };
+    const finish = await fetch('/auth/register/finish/' + encodeURIComponent(username), {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const result = await finish.json();
+    if (finish.ok) setStatus('Passkey registered for ' + username, result);
+    else setStatus('Registration failed', result);
+  } catch (err) { setStatus('Error: ' + err.message); }
+}
+async function loginPasskey() {
+  const username = document.getElementById('login-username').value.trim();
+  if (!username) { setStatus('Enter a username'); return; }
+  try {
+    const start = await fetch('/auth/login/start/' + encodeURIComponent(username), { method: 'POST' });
+    const rcr = await start.json();
+    if (!start.ok) { setStatus('Login start failed', rcr); return; }
+    const pk = rcr.publicKey;
+    pk.challenge = b64urlToBuf(pk.challenge);
+    if (pk.allowCredentials) pk.allowCredentials = pk.allowCredentials.map(c => ({ ...c, id: b64urlToBuf(c.id) }));
+    const cred = await navigator.credentials.get({ publicKey: pk });
+    const response = {
+      clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+      authenticatorData: bufToB64url(cred.response.authenticatorData),
+      signature: bufToB64url(cred.response.signature)
+    };
+    if (cred.response.userHandle) response.userHandle = bufToB64url(cred.response.userHandle);
+    const payload = { id: cred.id, rawId: bufToB64url(cred.rawId), type: cred.type, response };
+    const finish = await fetch('/auth/login/finish/' + encodeURIComponent(username), {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const result = await finish.json();
+    if (finish.ok) {
+      localStorage.setItem('egov_session', result.session_token);
+      setStatus('Signed in as ' + username, result);
+    } else setStatus('Login failed', result);
+  } catch (err) { setStatus('Error: ' + err.message); }
+}
 "#;
 
 fn layout(title: &str, content: Markup) -> Markup {
@@ -106,6 +195,7 @@ fn layout(title: &str, content: Markup) -> Markup {
                         a href="/" { "Overview" }
                         a href="/identities" { "Identities" }
                         a href="/events" { "Event log" }
+                        a href="/auth" { "Auth" }
                     }
                 }
                 main { (content) }
@@ -151,7 +241,10 @@ pub fn home(identities: usize, events: usize, chain_ok: bool) -> Markup {
             }
             p {
                 "Actions: " code { "identity.register" } ", " code { "identity.get" } ", "
-                code { "identity.list" } ", " code { "event.list" } "."
+                code { "identity.list" } ", " code { "event.list" } ", "
+                code { "event.verify" } ", " code { "event.get" } ", "
+                code { "certificate.issue" } ", " code { "certificate.list" } ", "
+                code { "certificate.verify" } "."
             }
         },
     )
@@ -241,4 +334,30 @@ fn events_table_inner(events: &[SignedEvent], chain_ok: bool) -> Markup {
             }
         }
     }
+}
+
+pub fn auth_page() -> Markup {
+    layout(
+        "Authentication",
+        html! {
+            h1 { "Passkey authentication (FIDO2 / WebAuthn)" }
+            p.lead { "Register a passkey for an operator and sign in with it. Open this site via http://localhost:3000 for WebAuthn to work." }
+            div.cards {
+                div.card {
+                    h2 { "Register passkey" }
+                    label { "Username" input type="text" id="reg-username" placeholder="operator1"; }
+                    label { "Display name" input type="text" id="reg-display" placeholder="Operator One"; }
+                    button type="button" onclick="registerPasskey()" { "Register passkey" }
+                }
+                div.card {
+                    h2 { "Sign in" }
+                    label { "Username" input type="text" id="login-username" placeholder="operator1"; }
+                    button type="button" onclick="loginPasskey()" { "Sign in with passkey" }
+                }
+            }
+            p id="auth-status" {}
+            pre id="auth-result" {}
+            script { (PreEscaped(AUTH_JS)) }
+        },
+    )
 }

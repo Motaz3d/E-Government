@@ -20,6 +20,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+webauthn-rs = "0.6.3"
 
 [dev-dependencies]
 http-body-util.workspace = true

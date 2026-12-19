@@ -57,7 +57,18 @@ cargo test --workspace            # unit + integration tests
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 Endpoints: `/` overview, `/identities` civil registry, `/events` signed event log,
-`/healthz` status JSON, `POST /api/requests` request/response envelope API.
+`/auth` passkey sign-in, `/healthz` status JSON, `POST /api/requests` envelope API.
+
+Environment:
+- `EGOV_DB` — SQLite database path (default `egov.db`; identities, signed events, signing key, operators).
+- `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGIN` — WebAuthn relying party (defaults `localhost` / `http://localhost:3000`).
+
+API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identity.list`,
+`event.list`, `event.get`, `event.verify`, `certificate.issue`, `certificate.list`, `certificate.verify`.
+Every request is recorded as an `audit.request` event.
+
+Passkey auth (`/auth` page): `POST /auth/register/start`, `POST /auth/register/finish/{username}`,
+`POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`.
 
 ## License
 [EUPL-1.2](LICENSE) — European Union Public Licence v1.2 (free/libre, strong copyleft, EU-governance friendly).

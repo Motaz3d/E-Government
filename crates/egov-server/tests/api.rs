@@ -266,3 +266,71 @@ async fn persistence_survives_restart() {
         let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
     }
 }
+
+#[tokio::test]
+async fn auth_register_start_returns_public_key_options() {
+    let app = router(AppState::new());
+    let response = app
+        .oneshot(post_json(
+            "/auth/register/start",
+            &serde_json::json!({ "username": "operator1", "display_name": "Operator One" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert!(json["publicKey"]["challenge"].is_string());
+    assert!(json["publicKey"]["user"]["id"].is_string());
+    assert_eq!(json["publicKey"]["rp"]["id"], "localhost");
+}
+
+#[tokio::test]
+async fn auth_login_start_unknown_operator_is_not_found() {
+    let app = router(AppState::new());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/auth/login/start/nobody")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn auth_me_requires_valid_token() {
+    let app = router(AppState::new());
+    let response = app
+        .clone()
+        .oneshot(Request::get("/auth/me").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/auth/me")
+                .header("Authorization", "Bearer bogus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn auth_page_renders() {
+    let app = router(AppState::new());
+    let response = app
+        .oneshot(Request::get("/auth").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_string(response).await;
+    assert!(html.contains("Passkey authentication"));
+    assert!(html.contains("navigator.credentials.create"));
+}

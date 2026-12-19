@@ -20,9 +20,11 @@ use maud::Markup;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub mod auth;
 pub mod storage;
 pub mod templates;
 
+use crate::auth::AuthState;
 use crate::storage::{Database, SqliteIdentityStore};
 
 #[derive(Debug, thiserror::Error)]
@@ -39,11 +41,12 @@ pub enum AppError {
 #[derive(Clone)]
 pub struct AppState(Arc<Mutex<App>>);
 
-/// The application: civil registry plus signed event log.
+/// The application: civil registry, signed event log, and operator auth.
 pub struct App {
     pub identities: Box<dyn IdentityStore>,
     pub log: EventLog,
-    events_db: Option<Database>,
+    pub(crate) events_db: Option<Database>,
+    pub(crate) auth: AuthState,
 }
 
 impl Default for App {
@@ -59,6 +62,7 @@ impl App {
             identities: Box::new(InMemoryIdentityStore::new()),
             log: EventLog::new(EventLog::generate_key()),
             events_db: None,
+            auth: AuthState::new(),
         }
     }
 
@@ -75,10 +79,13 @@ impl App {
         };
         let log = EventLog::from_events(SigningKey::from_bytes(&seed), db.load_events()?)?;
         let identities = Box::new(SqliteIdentityStore::open(path.as_ref())?);
+        let mut auth = AuthState::new();
+        auth.load(&db)?;
         Ok(Self {
             identities,
             log,
             events_db: Some(db),
+            auth,
         })
     }
 
@@ -279,6 +286,15 @@ pub fn router(state: AppState) -> Router {
         .route("/identities", get(identities_page).post(create_identity))
         .route("/events", get(events_page))
         .route("/events/table", get(events_table_fragment))
+        .route("/auth", get(auth_page))
+        .route("/auth/register/start", post(auth::register_start))
+        .route(
+            "/auth/register/finish/{username}",
+            post(auth::register_finish),
+        )
+        .route("/auth/login/start/{username}", post(auth::login_start))
+        .route("/auth/login/finish/{username}", post(auth::login_finish))
+        .route("/auth/me", get(auth::me))
         .route("/healthz", get(healthz))
         .route("/api/requests", post(submit_request))
         .with_state(state)
@@ -333,6 +349,10 @@ async fn events_table_fragment(State(state): State<AppState>) -> Html<String> {
     let (events, chain_ok) =
         state.with(|app| (app.log.events().to_vec(), app.log.verify().is_ok()));
     page(templates::events_table(&events, chain_ok))
+}
+
+async fn auth_page() -> Html<String> {
+    page(templates::auth_page())
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<Value> {

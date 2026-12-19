@@ -1,6 +1,6 @@
-//! Persistent storage (SQLite) for identities, the signed event log, and the
-//! platform signing key. Used when the server runs with a database path; the
-//! in-memory backends remain available for tests.
+//! Persistent storage (SQLite) for identities, the signed event log, the
+//! platform signing key, and operator passkeys. Used when the server runs with
+//! a database path; the in-memory backends remain available for tests.
 
 use std::path::Path;
 
@@ -11,7 +11,16 @@ use rusqlite::{Connection, params};
 
 use crate::AppError;
 
-/// Persistent storage for events and platform metadata (signing key).
+/// A persisted operator row (passkeys stored as a JSON array).
+#[derive(Debug, Clone)]
+pub struct OperatorRow {
+    pub username: String,
+    pub user_uuid: String,
+    pub display_name: String,
+    pub passkeys: String,
+}
+
+/// Persistent storage for events, operators, and platform metadata (signing key).
 pub struct Database {
     conn: Connection,
 }
@@ -45,6 +54,12 @@ impl Database {
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS operators (
+                username TEXT PRIMARY KEY,
+                user_uuid TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                passkeys TEXT NOT NULL
             );
             "#,
         )
@@ -134,6 +149,44 @@ impl Database {
             events.push(event);
         }
         Ok(events)
+    }
+
+    pub fn load_operators(&self) -> Result<Vec<OperatorRow>, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT username, user_uuid, display_name, passkeys FROM operators")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OperatorRow {
+                username: row.get(0)?,
+                user_uuid: row.get(1)?,
+                display_name: row.get(2)?,
+                passkeys: row.get(3)?,
+            })
+        })?;
+        let mut operators = Vec::new();
+        for row in rows {
+            operators.push(row?);
+        }
+        Ok(operators)
+    }
+
+    pub fn save_operator(
+        &self,
+        username: &str,
+        user_uuid: &str,
+        display_name: &str,
+        passkeys_json: &str,
+    ) -> Result<(), AppError> {
+        self.conn.execute(
+            "INSERT INTO operators (username, user_uuid, display_name, passkeys)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(username) DO UPDATE SET
+                user_uuid = excluded.user_uuid,
+                display_name = excluded.display_name,
+                passkeys = excluded.passkeys",
+            params![username, user_uuid, display_name, passkeys_json],
+        )?;
+        Ok(())
     }
 }
 
