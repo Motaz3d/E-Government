@@ -152,3 +152,117 @@ async fn form_registration_redirects_and_appears_in_html() {
     assert!(html.contains("identity.registered"));
     assert!(html.contains("verified"));
 }
+
+#[tokio::test]
+async fn event_verify_reports_chain_ok() {
+    let app = router(AppState::new());
+    let verify = RequestEnvelope::new(actor(), "event.verify", serde_json::json!({}));
+    let response = app
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["chain_ok"], true);
+}
+
+#[tokio::test]
+async fn certificate_issue_list_and_verify() {
+    let app = router(AppState::new());
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json("/api/requests", &register))
+        .await
+        .unwrap();
+    let subject = IdentityId::derive("LU-1990-0001");
+
+    let issue = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({
+            "subject_id": subject,
+            "type": "EducationalCertificate",
+            "claims": { "degree": "BSc Computer Science", "year": 2026 }
+        }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &issue))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    let credential = envelope.payload["credential"].clone();
+    assert_eq!(credential["type"][1], "EducationalCertificate");
+
+    let list = RequestEnvelope::new(actor(), "certificate.list", serde_json::json!({}));
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &list))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["credentials"].as_array().unwrap().len(), 1);
+
+    let verify = RequestEnvelope::new(
+        actor(),
+        "certificate.verify",
+        serde_json::json!({ "credential": credential }),
+    );
+    let response = app
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["verified"], true);
+}
+
+#[tokio::test]
+async fn persistence_survives_restart() {
+    let db = std::env::temp_dir().join(format!("egov-persist-{}.db", std::process::id()));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+
+    let app = router(AppState::open(&db).unwrap());
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json("/api/requests", &register))
+        .await
+        .unwrap();
+    drop(app);
+
+    // Reopen the same database: identity and signed chain must survive.
+    let app = router(AppState::open(&db).unwrap());
+    let list = RequestEnvelope::new(actor(), "identity.list", serde_json::json!({}));
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &list))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["identities"].as_array().unwrap().len(), 1);
+
+    let verify = RequestEnvelope::new(actor(), "event.verify", serde_json::json!({}));
+    let response = app
+        .oneshot(post_json("/api/requests", &verify))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["chain_ok"], true);
+    assert!(envelope.payload["events"].as_u64().unwrap() >= 2);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+}

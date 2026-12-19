@@ -79,6 +79,31 @@ impl EventLog {
         self.signing_key.verifying_key()
     }
 
+    /// Return the private signing key (server-only use, e.g. issuing credentials).
+    pub fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
+    /// Export the signing key seed so it can be persisted across restarts.
+    pub fn signing_seed(&self) -> [u8; 32] {
+        self.signing_key.to_bytes()
+    }
+
+    /// Rebuild a log from a persisted key and an ordered list of events.
+    ///
+    /// Fails if the persisted chain does not verify against the key.
+    pub fn from_events(
+        signing_key: SigningKey,
+        events: Vec<SignedEvent>,
+    ) -> Result<Self, LogError> {
+        let log = Self {
+            signing_key,
+            events,
+        };
+        log.verify()?;
+        Ok(log)
+    }
+
     pub fn events(&self) -> &[SignedEvent] {
         &self.events
     }

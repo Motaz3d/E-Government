@@ -3,3 +3,7 @@
 .DS_Store
 .env
 logs/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal

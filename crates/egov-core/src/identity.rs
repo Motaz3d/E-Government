@@ -62,12 +62,14 @@ pub enum IdentityError {
     AlreadyRegistered(IdentityId),
     #[error("identity not found: {0}")]
     NotFound(IdentityId),
+    #[error("storage failure: {0}")]
+    Storage(String),
 }
 
-/// Storage boundary for identities; the in-memory store is the reference implementation.
-pub trait IdentityStore {
+/// Storage boundary for identities; implementable by in-memory and persistent backends.
+pub trait IdentityStore: Send {
     fn insert(&mut self, identity: Identity) -> Result<(), IdentityError>;
-    fn get(&self, id: &IdentityId) -> Option<&Identity>;
+    fn get(&self, id: &IdentityId) -> Option<Identity>;
     fn list(&self) -> Vec<Identity>;
 }
 
@@ -114,8 +116,8 @@ impl IdentityStore for InMemoryIdentityStore {
         Ok(())
     }
 
-    fn get(&self, id: &IdentityId) -> Option<&Identity> {
-        self.identities.get(id)
+    fn get(&self, id: &IdentityId) -> Option<Identity> {
+        self.identities.get(id).cloned()
     }
 
     fn list(&self) -> Vec<Identity> {

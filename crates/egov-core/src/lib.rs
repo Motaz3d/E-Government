@@ -8,3 +8,4 @@
 pub mod envelope;
 pub mod event_log;
 pub mod identity;
+pub mod vc;

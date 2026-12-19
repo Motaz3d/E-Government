@@ -1,22 +1,39 @@
 //! HTTP layer: axum + Maud server-side rendering + HTMX fragments,
 //! on top of the core primitives in `egov-core`.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
+use chrono::Utc;
+use ed25519_dalek::SigningKey;
 use egov_core::envelope::{RequestEnvelope, ResponseEnvelope};
-use egov_core::event_log::EventLog;
+use egov_core::event_log::{EventLog, LogError};
 use egov_core::identity::{
     Identity, IdentityError, IdentityId, IdentityStore, InMemoryIdentityStore,
 };
+use egov_core::vc::{Credential, ISSUER_DID, SignedCredential};
 use maud::Markup;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub mod storage;
 pub mod templates;
+
+use crate::storage::{Database, SqliteIdentityStore};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("storage: {0}")]
+    Storage(#[from] rusqlite::Error),
+    #[error("event log: {0}")]
+    Log(#[from] LogError),
+    #[error("corrupt stored value: {0}")]
+    Corrupt(String),
+}
 
 /// Shared, thread-safe application state.
 #[derive(Clone)]
@@ -24,8 +41,9 @@ pub struct AppState(Arc<Mutex<App>>);
 
 /// The application: civil registry plus signed event log.
 pub struct App {
-    pub identities: InMemoryIdentityStore,
+    pub identities: Box<dyn IdentityStore>,
     pub log: EventLog,
+    events_db: Option<Database>,
 }
 
 impl Default for App {
@@ -35,10 +53,46 @@ impl Default for App {
 }
 
 impl App {
+    /// In-memory application (used by tests).
     pub fn new() -> Self {
         Self {
-            identities: InMemoryIdentityStore::new(),
+            identities: Box::new(InMemoryIdentityStore::new()),
             log: EventLog::new(EventLog::generate_key()),
+            events_db: None,
+        }
+    }
+
+    /// Persistent application backed by SQLite.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, AppError> {
+        let db = Database::open(path.as_ref())?;
+        let seed = match db.load_signing_seed()? {
+            Some(seed) => seed,
+            None => {
+                let seed = EventLog::generate_key().to_bytes();
+                db.save_signing_seed(seed)?;
+                seed
+            }
+        };
+        let log = EventLog::from_events(SigningKey::from_bytes(&seed), db.load_events()?)?;
+        let identities = Box::new(SqliteIdentityStore::open(path.as_ref())?);
+        Ok(Self {
+            identities,
+            log,
+            events_db: Some(db),
+        })
+    }
+
+    /// Append an event to the in-memory chain and, when persistent, to the database.
+    fn append_event(&mut self, kind: &str, actor: IdentityId, payload: Value) {
+        match self.log.append(kind, actor, payload) {
+            Ok(event) => {
+                if let Some(db) = &self.events_db
+                    && let Err(err) = db.insert_event(event)
+                {
+                    tracing::error!(%err, "failed to persist event");
+                }
+            }
+            Err(err) => tracing::error!(%err, "failed to append event"),
         }
     }
 
@@ -49,19 +103,33 @@ impl App {
         display_name: &str,
         actor: &IdentityId,
     ) -> Result<Identity, IdentityError> {
-        let identity = self.identities.register(registry_key, display_name)?;
-        if let Err(err) = self.log.append(
+        let identity = Identity {
+            id: IdentityId::derive(registry_key),
+            display_name: display_name.to_string(),
+            created_at: Utc::now(),
+        };
+        self.identities.insert(identity.clone())?;
+        self.append_event(
             "identity.registered",
             actor.clone(),
             json!({ "identity_id": identity.id, "display_name": identity.display_name }),
-        ) {
-            tracing::error!(%err, "failed to append identity.registered event");
-        }
+        );
         Ok(identity)
     }
 
-    /// Handle a request envelope and produce its correlated response.
+    /// Handle a request envelope and produce its correlated response,
+    /// recording an audit event for every request.
     pub fn handle(&mut self, request: &RequestEnvelope) -> ResponseEnvelope {
+        let response = self.dispatch(request);
+        self.append_event(
+            "audit.request",
+            request.actor.clone(),
+            json!({ "action": request.action, "status": response.status }),
+        );
+        response
+    }
+
+    fn dispatch(&mut self, request: &RequestEnvelope) -> ResponseEnvelope {
         match request.action.as_str() {
             "identity.register" => {
                 let Some(registry_key) =
@@ -102,6 +170,79 @@ impl App {
                 let events = self.log.events();
                 ResponseEnvelope::ok(request, json!({ "events": events }))
             }
+            "event.get" => {
+                let Some(seq) = request.payload.get("seq").and_then(Value::as_u64) else {
+                    return ResponseEnvelope::rejected(request, "payload.seq is required");
+                };
+                match self.log.events().iter().find(|event| event.body.seq == seq) {
+                    Some(event) => ResponseEnvelope::ok(request, json!({ "event": event })),
+                    None => {
+                        ResponseEnvelope::not_found(request, format!("no event with seq {seq}"))
+                    }
+                }
+            }
+            "event.verify" => {
+                let chain_ok = self.log.verify().is_ok();
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "chain_ok": chain_ok, "events": self.log.len() }),
+                )
+            }
+            "certificate.issue" => {
+                let Some(subject_raw) = request.payload.get("subject_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.subject_id is required");
+                };
+                let subject = match IdentityId::parse(subject_raw) {
+                    Ok(subject) => subject,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&subject).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown subject {subject}"),
+                    );
+                }
+                let credential_type = request
+                    .payload
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EducationalCertificate");
+                let claims = request.payload.get("claims").cloned().unwrap_or(json!({}));
+                let issuer = IdentityId::parse(ISSUER_DID).expect("static issuer DID");
+                let credential = Credential::new(issuer, subject.clone(), credential_type, claims);
+                let signed = SignedCredential::issue(credential, self.log.signing_key());
+                self.append_event(
+                    "certificate.issued",
+                    request.actor.clone(),
+                    json!({ "credential": signed.clone(), "subject": subject }),
+                );
+                ResponseEnvelope::ok(request, json!({ "credential": signed }))
+            }
+            "certificate.list" => {
+                let credentials: Vec<Value> = self
+                    .log
+                    .events()
+                    .iter()
+                    .filter(|event| event.body.kind == "certificate.issued")
+                    .filter_map(|event| event.body.payload.get("credential").cloned())
+                    .collect();
+                ResponseEnvelope::ok(request, json!({ "credentials": credentials }))
+            }
+            "certificate.verify" => {
+                let Some(value) = request.payload.get("credential") else {
+                    return ResponseEnvelope::rejected(request, "payload.credential is required");
+                };
+                match serde_json::from_value::<SignedCredential>(value.clone()) {
+                    Ok(signed) => {
+                        let verified = signed.verify(&self.log.verifying_key());
+                        ResponseEnvelope::ok(request, json!({ "verified": verified }))
+                    }
+                    Err(err) => {
+                        ResponseEnvelope::rejected(request, format!("invalid credential: {err}"))
+                    }
+                }
+            }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
     }
@@ -110,6 +251,10 @@ impl App {
 impl AppState {
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(App::new())))
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, AppError> {
+        Ok(Self(Arc::new(Mutex::new(App::open(path)?))))
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut App) -> T) -> T {
@@ -146,7 +291,7 @@ fn page(markup: Markup) -> Html<String> {
 async fn home(State(state): State<AppState>) -> Html<String> {
     let (identities, events, chain_ok) = state.with(|app| {
         (
-            app.identities.len(),
+            app.identities.list().len(),
             app.log.len(),
             app.log.verify().is_ok(),
         )
@@ -193,7 +338,7 @@ async fn events_table_fragment(State(state): State<AppState>) -> Html<String> {
 async fn healthz(State(state): State<AppState>) -> Json<Value> {
     let (identities, events, chain_ok) = state.with(|app| {
         (
-            app.identities.len(),
+            app.identities.list().len(),
             app.log.len(),
             app.log.verify().is_ok(),
         )

@@ -14,10 +14,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(3000);
+    let db_path = std::env::var("EGOV_DB").unwrap_or_else(|_| "egov.db".to_string());
 
-    let app = router(AppState::new());
+    let app = router(AppState::open(&db_path)?);
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-    tracing::info!("listening on http://127.0.0.1:{port}");
+    tracing::info!("listening on http://127.0.0.1:{port} (db: {db_path})");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
