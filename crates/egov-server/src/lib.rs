@@ -1564,6 +1564,20 @@ impl App {
                     Ok(grantee) => grantee,
                     Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
                 };
+                if let Some(delegate_raw) =
+                    request.payload.get("delegate_id").and_then(Value::as_str)
+                {
+                    let delegate = match IdentityId::parse(delegate_raw) {
+                        Ok(delegate) => delegate,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    };
+                    if !self.delegated(&grantee, &delegate, "data.exchange") {
+                        return ResponseEnvelope::rejected(
+                            request,
+                            "no active delegation for data exchange",
+                        );
+                    }
+                }
                 let Some(scope) = request.payload.get("scope").and_then(Value::as_str) else {
                     return ResponseEnvelope::rejected(request, "payload.scope is required");
                 };

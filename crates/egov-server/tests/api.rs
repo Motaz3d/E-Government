@@ -2041,3 +2041,73 @@ async fn lifeevent_retirement_and_tax_year() {
     assert_eq!(envelope.status, Status::Ok);
     assert_eq!(envelope.payload["credential"]["claims"]["year"], "2026");
 }
+
+#[tokio::test]
+async fn data_exchange_requires_delegation() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    for (key, name) in [
+        ("LU-1990-0001", "Citizen"),
+        ("LU-agency-1", "Agency"),
+        ("LU-agency-2", "DelegateOrg"),
+    ] {
+        let register = RequestEnvelope::new(
+            actor(),
+            "identity.register",
+            serde_json::json!({ "registry_key": key, "display_name": name }),
+        );
+        let _ = app
+            .clone()
+            .oneshot(post_json_auth("/api/requests", &register, &token))
+            .await
+            .unwrap();
+    }
+    let subject = IdentityId::derive("LU-1990-0001");
+    let grantee = IdentityId::derive("LU-agency-1");
+    let delegate = IdentityId::derive("LU-agency-2");
+
+    let consent = RequestEnvelope::new(
+        actor(),
+        "consent.grant",
+        serde_json::json!({ "subject_id": subject, "grantee_id": grantee, "scope": ["name"] }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &consent, &token))
+        .await
+        .unwrap();
+
+    let exchange = RequestEnvelope::new(
+        actor(),
+        "data.exchange",
+        serde_json::json!({ "subject_id": subject, "grantee_id": grantee, "scope": "name", "delegate_id": delegate }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &exchange))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+
+    let delegation = RequestEnvelope::new(
+        actor(),
+        "delegation.grant",
+        serde_json::json!({ "principal_id": grantee, "delegate_id": delegate, "scope": ["data.exchange"] }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &delegation, &token))
+        .await
+        .unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &exchange))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["value"], "Citizen");
+}
