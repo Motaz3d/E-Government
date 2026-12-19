@@ -1,0 +1,244 @@
+//! Server-side rendered pages (Maud) and HTMX fragments.
+
+use egov_core::event_log::SignedEvent;
+use egov_core::identity::Identity;
+use maud::{DOCTYPE, Markup, PreEscaped, html};
+
+const CSS: &str = r#"
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --text: #14181f;
+  --muted: #5b6675;
+  --border: #dfe3ea;
+  --accent: #1d4ed8;
+  --ok: #15803d;
+  --bad: #b91c1c;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.5;
+}
+header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+nav {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 0.9rem 1.25rem;
+  display: flex;
+  gap: 1.5rem;
+  align-items: center;
+}
+nav .brand { font-weight: 700; letter-spacing: 0.02em; margin-right: auto; }
+nav a { color: var(--text); text-decoration: none; }
+nav a:hover { color: var(--accent); }
+main { max-width: 960px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+h1 { font-size: 1.6rem; margin: 0 0 0.5rem; }
+h2 { font-size: 1.1rem; margin: 2rem 0 0.75rem; }
+p.lead { color: var(--muted); margin-top: 0; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1rem 1.1rem;
+}
+.card .label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; }
+.card .value { font-size: 1.6rem; font-weight: 600; margin-top: 0.2rem; }
+.ok { color: var(--ok); }
+.bad { color: var(--bad); }
+table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+th, td { text-align: left; padding: 0.55rem 0.75rem; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
+th { background: #f0f2f6; color: var(--muted); font-weight: 600; }
+tr:last-child td { border-bottom: none; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
+form.inline { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-end; margin-bottom: 1.25rem; }
+form.inline label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; color: var(--muted); }
+input[type="text"] {
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.9rem;
+  min-width: 220px;
+}
+button {
+  padding: 0.55rem 1rem;
+  border: none;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+button:hover { filter: brightness(1.08); }
+pre {
+  background: #101418;
+  color: #e6edf3;
+  padding: 1rem;
+  border-radius: 10px;
+  overflow-x: auto;
+  font-size: 0.82rem;
+}
+.empty { color: var(--muted); font-style: italic; }
+"#;
+
+fn layout(title: &str, content: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { (title) " — E-Government" }
+                script src="https://unpkg.com/htmx.org@2.0.4" {}
+                style { (PreEscaped(CSS)) }
+            }
+            body {
+                header {
+                    nav {
+                        span.brand { "E-Government" }
+                        a href="/" { "Overview" }
+                        a href="/identities" { "Identities" }
+                        a href="/events" { "Event log" }
+                    }
+                }
+                main { (content) }
+            }
+        }
+    }
+}
+
+pub fn home(identities: usize, events: usize, chain_ok: bool) -> Markup {
+    layout(
+        "Overview",
+        html! {
+            h1 { "Open Sovereign E-Government Platform" }
+            p.lead { "Every interaction is a request/response; every state change is a signed, append-only event." }
+            div.cards {
+                div.card {
+                    div.label { "Identities" }
+                    div.value { (identities) }
+                }
+                div.card {
+                    div.label { "Events" }
+                    div.value { (events) }
+                }
+                div.card {
+                    div.label { "Event chain" }
+                    @if chain_ok {
+                        div.value.ok { "Verified" }
+                    } @else {
+                        div.value.bad { "Broken" }
+                    }
+                }
+            }
+            h2 { "Request API" }
+            p { "Submit a request envelope to " code { "POST /api/requests" } " and receive its correlated response:" }
+            pre {
+                (r#"{
+  "id": "0b6f5e2c-3f5a-4c9e-9a9e-2f6b1d8c7a11",
+  "actor": "did:egov:4f1c...",
+  "action": "identity.register",
+  "payload": { "registry_key": "LU-1990-0001", "display_name": "Ada Lovelace" },
+  "issued_at": "2026-12-19T18:00:00Z"
+}"#)
+            }
+            p {
+                "Actions: " code { "identity.register" } ", " code { "identity.get" } ", "
+                code { "identity.list" } ", " code { "event.list" } "."
+            }
+        },
+    )
+}
+
+pub fn identities(identities: &[Identity]) -> Markup {
+    layout(
+        "Identities",
+        html! {
+            h1 { "Civil registry" }
+            p.lead { "Identities are derived from a registry key; the key itself is never stored." }
+            form.inline method="post" action="/identities" {
+                label { "Registry key" input type="text" name="registry_key" required placeholder="LU-1990-0001"; }
+                label { "Display name" input type="text" name="display_name" required placeholder="Ada Lovelace"; }
+                button type="submit" { "Register identity" }
+            }
+            @if identities.is_empty() {
+                p.empty { "No identities registered yet." }
+            } @else {
+                table {
+                    thead { tr { th { "Identifier" } th { "Display name" } th { "Registered" } } }
+                    tbody {
+                        @for identity in identities {
+                            tr {
+                                td.mono { (identity.id) }
+                                td { (identity.display_name) }
+                                td { (identity.created_at.format("%Y-%m-%d %H:%M UTC")) }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+pub fn events_page(events: &[SignedEvent], chain_ok: bool) -> Markup {
+    layout(
+        "Event log",
+        html! {
+            h1 { "Signed event log" }
+            p.lead { "Append-only, hash-chained, Ed25519-signed. Refreshes automatically." }
+            div
+                id="events-table"
+                hx-get="/events/table"
+                hx-trigger="every 5s"
+                hx-swap="innerHTML"
+            {
+                (events_table_inner(events, chain_ok))
+            }
+        },
+    )
+}
+
+pub fn events_table(events: &[SignedEvent], chain_ok: bool) -> Markup {
+    events_table_inner(events, chain_ok)
+}
+
+fn events_table_inner(events: &[SignedEvent], chain_ok: bool) -> Markup {
+    html! {
+        p {
+            "Chain status: "
+            @if chain_ok {
+                strong.ok { "verified" }
+            } @else {
+                strong.bad { "BROKEN" }
+            }
+        }
+        @if events.is_empty() {
+            p.empty { "No events recorded yet." }
+        } @else {
+            table {
+                thead {
+                    tr { th { "#" } th { "Kind" } th { "Actor" } th { "Recorded" } th { "Hash" } }
+                }
+                tbody {
+                    @for event in events.iter().rev() {
+                        tr {
+                            td { (event.body.seq) }
+                            td { (event.body.kind) }
+                            td.mono { (event.body.actor) }
+                            td { (event.body.recorded_at.format("%Y-%m-%d %H:%M:%S UTC")) }
+                            td.mono { (event.hash.get(..12).unwrap_or(&event.hash)) "…" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

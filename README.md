@@ -43,6 +43,22 @@ git push
 - **Weeks 5–8:** second module + tests + CI + SBOM.
 - **Weeks 9–12:** compliance mapping + docs + funding dossier.
 
+## Project layout
+```
+crates/
+  egov-core/     # primitives: identity, request/response envelope, signed event log
+  egov-server/   # axum + Maud SSR + HTMX web layer and JSON request API
+```
+
+## Run locally
+```bash
+cargo run -p egov-server          # http://127.0.0.1:3000 (PORT=… to override)
+cargo test --workspace            # unit + integration tests
+cargo clippy --workspace --all-targets -- -D warnings
+```
+Endpoints: `/` overview, `/identities` civil registry, `/events` signed event log,
+`/healthz` status JSON, `POST /api/requests` request/response envelope API.
+
 ## Work from terminal
 ```bash
 cd ~/Documents/work/E-Government

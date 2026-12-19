@@ -1,0 +1,154 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use egov_core::envelope::{RequestEnvelope, ResponseEnvelope, Status};
+use egov_core::identity::IdentityId;
+use egov_server::{AppState, router};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+async fn body_string(response: axum::response::Response) -> String {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn post_json(uri: &str, body: &impl serde::Serialize) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(body).unwrap()))
+        .unwrap()
+}
+
+fn actor() -> IdentityId {
+    IdentityId::derive("LU-operator-1")
+}
+
+#[tokio::test]
+async fn healthz_reports_empty_platform() {
+    let app = router(AppState::new());
+    let response = app
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(json["status"], "ok");
+    assert_eq!(json["identities"], 0);
+    assert_eq!(json["events"], 0);
+    assert_eq!(json["event_chain_ok"], true);
+}
+
+#[tokio::test]
+async fn api_register_then_get_identity() {
+    let app = router(AppState::new());
+
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada Lovelace" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &register))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.request_id, register.id);
+    let id = envelope.payload["identity"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let get = RequestEnvelope::new(actor(), "identity.get", serde_json::json!({ "id": id }));
+    let response = app.oneshot(post_json("/api/requests", &get)).await.unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["identity"]["display_name"], "Ada Lovelace");
+}
+
+#[tokio::test]
+async fn api_rejects_duplicate_and_unknown() {
+    let app = router(AppState::new());
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json("/api/requests", &register))
+        .await
+        .unwrap();
+
+    let duplicate = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Dup" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &duplicate))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+
+    let unknown = RequestEnvelope::new(actor(), "does.not.exist", serde_json::json!({}));
+    let response = app
+        .oneshot(post_json("/api/requests", &unknown))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+}
+
+#[tokio::test]
+async fn api_get_unknown_identity_is_not_found() {
+    let app = router(AppState::new());
+    let id = IdentityId::derive("missing");
+    let get = RequestEnvelope::new(actor(), "identity.get", serde_json::json!({ "id": id }));
+    let response = app.oneshot(post_json("/api/requests", &get)).await.unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::NotFound);
+}
+
+#[tokio::test]
+async fn form_registration_redirects_and_appears_in_html() {
+    let app = router(AppState::new());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/identities")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(
+                    "registry_key=LU-1990-0001&display_name=Ada+Lovelace",
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/identities");
+
+    let page = app
+        .clone()
+        .oneshot(Request::get("/identities").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = body_string(page).await;
+    assert!(html.contains("Ada Lovelace"));
+    assert!(html.contains("did:egov:"));
+
+    let events = app
+        .oneshot(Request::get("/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let html = body_string(events).await;
+    assert!(html.contains("identity.registered"));
+    assert!(html.contains("verified"));
+}
