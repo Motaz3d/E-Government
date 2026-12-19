@@ -14,6 +14,7 @@ use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use egov_core::application::{Application, ApplicationStatus};
 use egov_core::consent::Consent;
+use egov_core::delegation::Delegation;
 use egov_core::document::{SignedDocument, SignedTimestamp, TimestampToken};
 use egov_core::envelope::{RequestEnvelope, ResponseEnvelope};
 use egov_core::event_log::{EventLog, LogError};
@@ -1588,6 +1589,263 @@ impl App {
                     }
                 }
             }
+            "delegation.grant" => {
+                let principal = if let Some(raw) =
+                    request.payload.get("principal_id").and_then(Value::as_str)
+                {
+                    match IdentityId::parse(raw) {
+                        Ok(principal) => principal,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    }
+                } else if let Some(key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                {
+                    IdentityId::derive(key)
+                } else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.principal_id or payload.registry_key is required",
+                    );
+                };
+                let Some(delegate_raw) = request.payload.get("delegate_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.delegate_id is required");
+                };
+                let delegate = match IdentityId::parse(delegate_raw) {
+                    Ok(delegate) => delegate,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                if self.identities.get(&principal).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown principal {principal}"),
+                    );
+                }
+                if self.identities.get(&delegate).is_none() {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown delegate {delegate}"),
+                    );
+                }
+                let scope: Vec<String> = request
+                    .payload
+                    .get("scope")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if scope.is_empty() {
+                    return ResponseEnvelope::rejected(request, "payload.scope is required");
+                }
+                let valid_until = request
+                    .payload
+                    .get("valid_until")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|| Utc::now() + chrono::Duration::days(30));
+                let delegation_id = Uuid::new_v4();
+                self.append_event(
+                    "delegation.granted",
+                    request.actor.clone(),
+                    json!({
+                        "delegation_id": delegation_id,
+                        "principal_id": principal,
+                        "delegate_id": delegate,
+                        "scope": scope,
+                        "valid_until": valid_until.to_rfc3339(),
+                    }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "delegation_id": delegation_id, "status": "active" }),
+                )
+            }
+            "delegation.revoke" => {
+                let Some(id_raw) = request.payload.get("delegation_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        "payload.delegation_id is required",
+                    );
+                };
+                let delegation_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid delegation_id"),
+                };
+                if !Delegation::project(self.log.events(), Utc::now())
+                    .iter()
+                    .any(|d| d.id == delegation_id)
+                {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown delegation {delegation_id}"),
+                    );
+                }
+                self.append_event(
+                    "delegation.revoked",
+                    request.actor.clone(),
+                    json!({ "delegation_id": delegation_id }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "revoked": true, "delegation_id": delegation_id }),
+                )
+            }
+            "delegation.list" => {
+                let principal = request
+                    .payload
+                    .get("principal_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| IdentityId::parse(raw).ok());
+                let delegations = match principal {
+                    Some(principal) => Delegation::project(self.log.events(), Utc::now())
+                        .into_iter()
+                        .filter(|d| d.principal == principal)
+                        .collect(),
+                    None => Delegation::project(self.log.events(), Utc::now()),
+                };
+                ResponseEnvelope::ok(request, json!({ "delegations": delegations }))
+            }
+            "delegation.check" => {
+                let Some(principal_raw) =
+                    request.payload.get("principal_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.principal_id is required");
+                };
+                let Some(delegate_raw) = request.payload.get("delegate_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.delegate_id is required");
+                };
+                let principal = match IdentityId::parse(principal_raw) {
+                    Ok(principal) => principal,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let delegate = match IdentityId::parse(delegate_raw) {
+                    Ok(delegate) => delegate,
+                    Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                };
+                let scope = request
+                    .payload
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*");
+                let now = Utc::now();
+                let allowed = Delegation::project(self.log.events(), now).iter().any(|d| {
+                    d.principal == principal
+                        && d.delegate == delegate
+                        && d.is_active(now)
+                        && d.covers(scope)
+                });
+                ResponseEnvelope::ok(request, json!({ "allowed": allowed }))
+            }
+            "lifeevent.birth" => {
+                let Some(registry_key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.registry_key is required");
+                };
+                let Some(display_name) =
+                    request.payload.get("display_name").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.display_name is required");
+                };
+                let parent = request
+                    .payload
+                    .get("parent_registry_key")
+                    .and_then(Value::as_str)
+                    .map(IdentityId::derive);
+                let subject = IdentityId::derive(registry_key);
+                if self.identities.get(&subject).is_some() {
+                    return ResponseEnvelope::rejected(request, "identity already exists");
+                }
+                match self.register_identity(registry_key, display_name, &request.actor) {
+                    Ok(_) => {
+                        let issuer = IdentityId::parse(ISSUER_DID).expect("static issuer DID");
+                        let claims = json!({ "name": display_name, "parent": parent });
+                        let credential =
+                            Credential::new(issuer, subject.clone(), "BirthCertificate", claims);
+                        let signed = SignedCredential::issue(
+                            credential,
+                            self.issuance_keys
+                                .last()
+                                .expect("at least one issuance key"),
+                        );
+                        self.append_event(
+                            "certificate.issued",
+                            request.actor.clone(),
+                            json!({ "credential": signed.clone(), "subject": subject }),
+                        );
+                        ResponseEnvelope::ok(
+                            request,
+                            json!({ "identity": subject, "credential": signed }),
+                        )
+                    }
+                    Err(err) => ResponseEnvelope::rejected(request, err.to_string()),
+                }
+            }
+            "document.rfc3161" => {
+                use base64::Engine as _;
+                use base64::engine::general_purpose::STANDARD;
+
+                let Some(id_raw) = request.payload.get("document_id").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.document_id is required");
+                };
+                let document_id = match Uuid::parse_str(id_raw) {
+                    Ok(id) => id,
+                    Err(_) => return ResponseEnvelope::rejected(request, "invalid document_id"),
+                };
+                let Some(document) = SignedDocument::project(self.log.events())
+                    .into_iter()
+                    .find(|d| d.document_id == document_id)
+                else {
+                    return ResponseEnvelope::not_found(
+                        request,
+                        format!("unknown document {document_id}"),
+                    );
+                };
+                let Ok(hash_bytes) = hex::decode(&document.hash) else {
+                    return ResponseEnvelope::rejected(request, "document hash is not hex");
+                };
+                let request_der = egov_core::timestamp::build_timestamp_request_der(&hash_bytes);
+                let Some(tsa_url) = std::env::var("TSA_URL").ok() else {
+                    return ResponseEnvelope::rejected(request, "TSA_URL not configured");
+                };
+                match ureq::post(&tsa_url)
+                    .set("Content-Type", "application/timestamp-query")
+                    .send_bytes(&request_der)
+                {
+                    Ok(response) => {
+                        if response.status() >= 400 {
+                            return ResponseEnvelope::rejected(
+                                request,
+                                format!("TSA rejected: {}", response.status()),
+                            );
+                        }
+                        let mut body = Vec::new();
+                        if std::io::Read::read_to_end(&mut response.into_reader(), &mut body)
+                            .is_err()
+                        {
+                            return ResponseEnvelope::rejected(
+                                request,
+                                "failed to read TSA response",
+                            );
+                        }
+                        ResponseEnvelope::ok(
+                            request,
+                            json!({ "timestamp_response_b64": STANDARD.encode(body) }),
+                        )
+                    }
+                    Err(err) => {
+                        ResponseEnvelope::rejected(request, format!("TSA transport error: {err}"))
+                    }
+                }
+            }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
     }
@@ -1727,6 +1985,10 @@ fn is_sensitive(action: &str) -> bool {
             | "wallet.disclose"
             | "service.register"
             | "document.sign"
+            | "document.rfc3161"
+            | "delegation.grant"
+            | "delegation.revoke"
+            | "lifeevent.birth"
             | "totp.enroll"
             | "notification.send"
             | "payment.initiate"
@@ -1787,6 +2049,7 @@ pub fn router(state: AppState) -> Router {
         .route("/applications", get(applications_page))
         .route("/payments", get(payments_page))
         .route("/payments/webhook", post(webhook::webhook))
+        .route("/payments/export", get(payments_export))
         .route("/wallet", get(wallet_page))
         .route("/events", get(events_page))
         .route("/events/table", get(events_table_fragment))
@@ -1860,6 +2123,30 @@ async fn applications_page(State(state): State<AppState>) -> Html<String> {
 async fn payments_page(State(state): State<AppState>) -> Html<String> {
     let payments = state.with(|app| app.payments());
     page(templates::payments(&payments))
+}
+
+async fn payments_export(State(state): State<AppState>) -> Response {
+    let payments = state.with(|app| app.payments());
+    let mut csv = String::from(
+        "id,payer,amount,currency,status,provider_ref,reference,idempotency_key,created_at\n",
+    );
+    for payment in &payments {
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\n",
+            payment.id,
+            payment.payer,
+            payment.amount,
+            payment.currency,
+            payment.status.as_str(),
+            payment.provider_ref.as_deref().unwrap_or(""),
+            payment.reference.as_deref().unwrap_or(""),
+            payment.idempotency_key.as_deref().unwrap_or(""),
+            payment.created_at.to_rfc3339(),
+        ));
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "text/csv".parse().unwrap());
+    (headers, csv).into_response()
 }
 
 #[derive(Debug, Deserialize)]

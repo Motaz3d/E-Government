@@ -69,6 +69,8 @@ Environment:
 - `SEPA_GATEWAY_URL` — optional gateway endpoint to submit the pain.001 XML.
 - `STRIPE_SECRET_KEY` — Stripe test-mode key for `PAYMENT_PROVIDER=stripe`.
 - `PSP_WEBHOOK_SECRET` — shared HMAC secret for signed PSP webhooks (`POST /payments/webhook`).
+- `TSA_URL` — RFC 3161 time-stamp authority endpoint for `document.rfc3161`.
+- `GET /payments/export` — downloadable CSV of payments.
 - `RATE_LIMIT` / `RATE_LIMIT_WINDOW_SECS` — per-IP default request rate limit (defaults 200 / 60s).
 - `RATE_LIMIT_AUTH` / `RATE_LIMIT_API` / `RATE_LIMIT_WEBHOOK` — per-endpoint overrides (defaults 10 / 60 / 1000).
 - Request body limit: 1 MB (`DefaultBodyLimit`).
@@ -80,14 +82,15 @@ API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identi
 `consent.grant`, `consent.revoke`, `consent.get`, `consent.list`, `consent.check`,
 `wallet.list`, `wallet.disclose`, `wallet.verify`,
 `service.register`, `service.list`, `service.get`, `service.discover`,
-`document.sign`, `document.verify`, `document.timestamp`, `document.verify_timestamp`,
-`data.exchange`,
+`document.sign`, `document.verify`, `document.timestamp`, `document.verify_timestamp`, `document.rfc3161`,
+`data.exchange`, `delegation.grant`, `delegation.revoke`, `delegation.list`, `delegation.check`, `lifeevent.birth`,
 `totp.enroll`, `totp.verify`, `notification.send`, `payment.initiate`, `payment.settle`,
 `payment.refund`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
 `certificate.revoke`, `application.submit`, `application.transition`, `consent.grant`,
-`consent.revoke`, `wallet.disclose`, `service.register`, `document.sign`, `totp.enroll`,
+`consent.revoke`, `wallet.disclose`, `service.register`, `document.sign`, `document.rfc3161`,
+`delegation.grant`, `delegation.revoke`, `lifeevent.birth`, `totp.enroll`,
 `notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `key.rotate`)
 require an `Authorization: Bearer <session>` header.
 

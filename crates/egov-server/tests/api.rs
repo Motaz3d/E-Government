@@ -1640,3 +1640,174 @@ async fn payment_export_csv() {
     assert!(csv.starts_with("id,payer,amount,currency,status"));
     assert!(csv.contains("authorized"));
 }
+
+#[tokio::test]
+async fn delegation_grant_check_revoke() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    for (key, name) in [("LU-1990-0001", "Principal"), ("LU-1990-0002", "Delegate")] {
+        let register = RequestEnvelope::new(
+            actor(),
+            "identity.register",
+            serde_json::json!({ "registry_key": key, "display_name": name }),
+        );
+        let _ = app
+            .clone()
+            .oneshot(post_json_auth("/api/requests", &register, &token))
+            .await
+            .unwrap();
+    }
+    let principal = IdentityId::derive("LU-1990-0001");
+    let delegate = IdentityId::derive("LU-1990-0002");
+
+    let grant = RequestEnvelope::new(
+        actor(),
+        "delegation.grant",
+        serde_json::json!({ "principal_id": principal, "delegate_id": delegate, "scope": ["application"] }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &grant, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let delegation_id = envelope.payload["delegation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let check = RequestEnvelope::new(
+        actor(),
+        "delegation.check",
+        serde_json::json!({ "principal_id": principal, "delegate_id": delegate, "scope": "application" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &check))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["allowed"], true);
+
+    let revoke = RequestEnvelope::new(
+        actor(),
+        "delegation.revoke",
+        serde_json::json!({ "delegation_id": delegation_id }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &revoke, &token))
+        .await
+        .unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &check))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.payload["allowed"], false);
+}
+
+#[tokio::test]
+async fn lifeevent_birth_composite() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let birth = RequestEnvelope::new(
+        actor(),
+        "lifeevent.birth",
+        serde_json::json!({ "registry_key": "LU-2026-0001", "display_name": "Newborn", "parent_registry_key": "LU-1990-0001" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &birth, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["credential"]["claims"]["name"], "Newborn");
+
+    let get = RequestEnvelope::new(
+        actor(),
+        "identity.get",
+        serde_json::json!({ "id": IdentityId::derive("LU-2026-0001") }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json("/api/requests", &get))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["identity"]["display_name"], "Newborn");
+}
+
+#[tokio::test]
+async fn payments_export_route_returns_csv() {
+    let app = router(AppState::new());
+    let response = app
+        .oneshot(
+            Request::get("/payments/export")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(content_type.contains("text/csv"));
+    let body = body_string(response).await;
+    assert!(body.starts_with("id,payer,amount,currency,status"));
+}
+
+#[tokio::test]
+async fn document_rfc3161_requires_tsa_url() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let sign = RequestEnvelope::new(
+        actor(),
+        "document.sign",
+        serde_json::json!({ "subject_id": IdentityId::derive("LU-1990-0001"), "content": "x" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &sign, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let document_id = envelope.payload["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rfc = RequestEnvelope::new(
+        actor(),
+        "document.rfc3161",
+        serde_json::json!({ "document_id": document_id }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &rfc, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+}
