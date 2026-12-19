@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub mod auth;
+pub mod key;
 pub mod storage;
 pub mod templates;
 
@@ -42,10 +43,12 @@ pub enum AppError {
 #[derive(Clone)]
 pub struct AppState(Arc<Mutex<App>>);
 
-/// The application: civil registry, signed event log, and operator auth.
+/// The application: civil registry, signed event log, issuance keys, and operator auth.
 pub struct App {
     pub identities: Box<dyn IdentityStore>,
     pub log: EventLog,
+    /// Credential-issuance signing keys; the last one is current (rotation appends).
+    pub(crate) issuance_keys: Vec<SigningKey>,
     pub(crate) events_db: Option<Database>,
     pub(crate) auth: AuthState,
 }
@@ -62,6 +65,7 @@ impl App {
         Self {
             identities: Box::new(InMemoryIdentityStore::new()),
             log: EventLog::new(EventLog::generate_key()),
+            issuance_keys: vec![EventLog::generate_key()],
             events_db: None,
             auth: AuthState::new(),
         }
@@ -70,21 +74,39 @@ impl App {
     /// Persistent application backed by SQLite.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AppError> {
         let db = Database::open(path.as_ref())?;
-        let seed = match db.load_signing_seed()? {
+        let passphrase = key::passphrase();
+        let seed = match db.load_signing_seed(&passphrase)? {
             Some(seed) => seed,
             None => {
                 let seed = EventLog::generate_key().to_bytes();
-                db.save_signing_seed(seed)?;
+                db.save_signing_seed(seed, &passphrase)?;
                 seed
             }
         };
         let log = EventLog::from_events(SigningKey::from_bytes(&seed), db.load_events()?)?;
+
+        let issuance_seeds = db.load_issuance_seeds(&passphrase)?;
+        let issuance_keys: Vec<SigningKey> = if issuance_seeds.is_empty() {
+            let seeds = vec![EventLog::generate_key().to_bytes()];
+            db.save_issuance_seeds(&seeds, &passphrase)?;
+            seeds
+                .into_iter()
+                .map(|s| SigningKey::from_bytes(&s))
+                .collect()
+        } else {
+            issuance_seeds
+                .into_iter()
+                .map(|s| SigningKey::from_bytes(&s))
+                .collect()
+        };
+
         let identities = Box::new(SqliteIdentityStore::open(path.as_ref())?);
         let mut auth = AuthState::new();
         auth.load(&db)?;
         Ok(Self {
             identities,
             log,
+            issuance_keys,
             events_db: Some(db),
             auth,
         })
@@ -233,7 +255,12 @@ impl App {
                 let claims = request.payload.get("claims").cloned().unwrap_or(json!({}));
                 let issuer = IdentityId::parse(ISSUER_DID).expect("static issuer DID");
                 let credential = Credential::new(issuer, subject.clone(), credential_type, claims);
-                let signed = SignedCredential::issue(credential, self.log.signing_key());
+                let signed = SignedCredential::issue(
+                    credential,
+                    self.issuance_keys
+                        .last()
+                        .expect("at least one issuance key"),
+                );
                 self.append_event(
                     "certificate.issued",
                     request.actor.clone(),
@@ -257,13 +284,42 @@ impl App {
                 };
                 match serde_json::from_value::<SignedCredential>(value.clone()) {
                     Ok(signed) => {
-                        let verified = signed.verify(&self.log.verifying_key());
+                        let verified = self
+                            .issuance_keys
+                            .iter()
+                            .any(|key| signed.verify(&key.verifying_key()));
                         ResponseEnvelope::ok(request, json!({ "verified": verified }))
                     }
                     Err(err) => {
                         ResponseEnvelope::rejected(request, format!("invalid credential: {err}"))
                     }
                 }
+            }
+            "key.rotate" => {
+                let new_key = EventLog::generate_key();
+                let public_hex = hex::encode(new_key.verifying_key().to_bytes());
+                self.issuance_keys.push(new_key);
+                if let Some(db) = &self.events_db {
+                    let passphrase = key::passphrase();
+                    let seeds: Vec<[u8; 32]> =
+                        self.issuance_keys.iter().map(|k| k.to_bytes()).collect();
+                    if let Err(err) = db.save_issuance_seeds(&seeds, &passphrase) {
+                        tracing::error!(%err, "failed to persist issuance keys");
+                        return ResponseEnvelope::rejected(
+                            request,
+                            format!("failed to persist rotated key: {err}"),
+                        );
+                    }
+                }
+                self.append_event(
+                    "key.rotated",
+                    request.actor.clone(),
+                    json!({ "issuance_public_key": public_hex }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "rotated": true, "issuance_keys": self.issuance_keys.len() }),
+                )
             }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
@@ -282,7 +338,10 @@ impl App {
 }
 
 fn is_sensitive(action: &str) -> bool {
-    matches!(action, "identity.register" | "certificate.issue")
+    matches!(
+        action,
+        "identity.register" | "certificate.issue" | "key.rotate"
+    )
 }
 
 impl AppState {
@@ -296,7 +355,7 @@ impl AppState {
 
     /// Grant a session token for a username (used by tests and future admin flows).
     pub fn grant_session(&self, username: impl Into<String>) -> String {
-        self.with(|app| app.auth.grant_session(username))
+        self.with(|app| app.grant_session(username))
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut App) -> T) -> T {
@@ -305,6 +364,20 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut guard)
+    }
+}
+
+impl App {
+    /// Grant a session token, persisting it when running against a database.
+    pub fn grant_session(&mut self, username: impl Into<String>) -> String {
+        let username = username.into();
+        let token = self.auth.grant_session(username.clone());
+        if let Some(db) = &self.events_db
+            && let Err(err) = db.save_session(&token, &username)
+        {
+            tracing::error!(%err, "failed to persist session");
+        }
+        token
     }
 }
 

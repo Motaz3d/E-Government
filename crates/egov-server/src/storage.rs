@@ -1,6 +1,7 @@
-//! Persistent storage (SQLite) for identities, the signed event log, the
-//! platform signing key, and operator passkeys. Used when the server runs with
-//! a database path; the in-memory backends remain available for tests.
+//! Persistent storage (SQLite) for identities, the signed event log, operator
+//! passkeys, sessions, WebAuthn challenge state, and the platform signing keys.
+//! Used when the server runs with a database path; in-memory backends remain
+//! available for tests.
 
 use std::path::Path;
 
@@ -8,8 +9,10 @@ use chrono::{DateTime, Utc};
 use egov_core::event_log::{EventBody, SignedEvent};
 use egov_core::identity::{Identity, IdentityError, IdentityId, IdentityStore};
 use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
 
 use crate::AppError;
+use crate::key::{decrypt, encrypt};
 
 /// A persisted operator row (passkeys stored as a JSON array).
 #[derive(Debug, Clone)]
@@ -20,7 +23,38 @@ pub struct OperatorRow {
     pub passkeys: String,
 }
 
-/// Persistent storage for events, operators, and platform metadata (signing key).
+/// An encrypted-at-rest key seed: salt, nonce, and ciphertext (all hex).
+#[derive(Debug, Serialize, Deserialize)]
+struct EncryptedBlob {
+    algorithm: String,
+    kdf: String,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+impl EncryptedBlob {
+    fn new(seed: &[u8], passphrase: &[u8]) -> Self {
+        let (salt, nonce, ciphertext) = encrypt(seed, passphrase);
+        Self {
+            algorithm: "aes-256-gcm".to_string(),
+            kdf: "argon2id".to_string(),
+            salt: hex::encode(salt),
+            nonce: hex::encode(nonce),
+            ciphertext: hex::encode(ciphertext),
+        }
+    }
+
+    fn decrypt_seed(&self, passphrase: &[u8]) -> Option<[u8; 32]> {
+        let salt = hex::decode(&self.salt).ok()?;
+        let nonce = hex::decode(&self.nonce).ok()?;
+        let ciphertext = hex::decode(&self.ciphertext).ok()?;
+        let plaintext = decrypt(&salt, &nonce, &ciphertext, passphrase)?;
+        plaintext.try_into().ok()
+    }
+}
+
+/// Persistent storage for events, operators, sessions, and platform keys.
 pub struct Database {
     conn: Connection,
 }
@@ -61,34 +95,84 @@ impl Database {
                 display_name TEXT NOT NULL,
                 passkeys TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                username TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS webauthn_state (
+                key TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                state TEXT NOT NULL
+            );
             "#,
         )
     }
 
-    pub fn load_signing_seed(&self) -> Result<Option<[u8; 32]>, AppError> {
+    // --- encrypted signing keys ---
+
+    pub fn load_signing_seed(&self, passphrase: &[u8]) -> Result<Option<[u8; 32]>, AppError> {
         let mut stmt = self
             .conn
-            .prepare("SELECT value FROM meta WHERE key = 'signing_key_seed'")?;
+            .prepare("SELECT value FROM meta WHERE key = 'signing_key'")?;
         let mut rows = stmt.query([])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
         let value: String = row.get(0)?;
-        let bytes = hex::decode(value).map_err(|_| AppError::Corrupt("signing_key_seed".into()))?;
-        let seed: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| AppError::Corrupt("signing_key_seed".into()))?;
-        Ok(Some(seed))
+        let blob: EncryptedBlob =
+            serde_json::from_str(&value).map_err(|_| AppError::Corrupt("signing_key".into()))?;
+        Ok(blob.decrypt_seed(passphrase))
     }
 
-    pub fn save_signing_seed(&self, seed: [u8; 32]) -> Result<(), AppError> {
+    pub fn save_signing_seed(&self, seed: [u8; 32], passphrase: &[u8]) -> Result<(), AppError> {
+        let blob = EncryptedBlob::new(&seed, passphrase);
+        let json =
+            serde_json::to_string(&blob).map_err(|_| AppError::Corrupt("signing_key".into()))?;
         self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES ('signing_key_seed', ?1)
+            "INSERT INTO meta (key, value) VALUES ('signing_key', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![hex::encode(seed)],
+            params![json],
         )?;
         Ok(())
     }
+
+    pub fn load_issuance_seeds(&self, passphrase: &[u8]) -> Result<Vec<[u8; 32]>, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM meta WHERE key = 'issuance_keys'")?;
+        let mut rows = stmt.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(Vec::new());
+        };
+        let value: String = row.get(0)?;
+        let blobs: Vec<EncryptedBlob> =
+            serde_json::from_str(&value).map_err(|_| AppError::Corrupt("issuance_keys".into()))?;
+        Ok(blobs
+            .iter()
+            .filter_map(|blob| blob.decrypt_seed(passphrase))
+            .collect())
+    }
+
+    pub fn save_issuance_seeds(
+        &self,
+        seeds: &[[u8; 32]],
+        passphrase: &[u8],
+    ) -> Result<(), AppError> {
+        let blobs: Vec<EncryptedBlob> = seeds
+            .iter()
+            .map(|seed| EncryptedBlob::new(seed, passphrase))
+            .collect();
+        let json =
+            serde_json::to_string(&blobs).map_err(|_| AppError::Corrupt("issuance_keys".into()))?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('issuance_keys', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    // --- events ---
 
     pub fn insert_event(&self, event: &SignedEvent) -> Result<(), AppError> {
         self.conn.execute(
@@ -151,6 +235,8 @@ impl Database {
         Ok(events)
     }
 
+    // --- operators ---
+
     pub fn load_operators(&self) -> Result<Vec<OperatorRow>, AppError> {
         let mut stmt = self
             .conn
@@ -186,6 +272,56 @@ impl Database {
                 passkeys = excluded.passkeys",
             params![username, user_uuid, display_name, passkeys_json],
         )?;
+        Ok(())
+    }
+
+    // --- sessions ---
+
+    pub fn save_session(&self, token: &str, username: &str) -> Result<(), AppError> {
+        self.conn.execute(
+            "INSERT INTO sessions (token, username) VALUES (?1, ?2)
+             ON CONFLICT(token) DO UPDATE SET username = excluded.username",
+            params![token, username],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_sessions(&self) -> Result<Vec<(String, String)>, AppError> {
+        let mut stmt = self.conn.prepare("SELECT token, username FROM sessions")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
+    }
+
+    // --- WebAuthn challenge state ---
+
+    pub fn save_webauthn_state(&self, key: &str, kind: &str, state: &str) -> Result<(), AppError> {
+        self.conn.execute(
+            "INSERT INTO webauthn_state (key, kind, state) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET kind = excluded.kind, state = excluded.state",
+            params![key, kind, state],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_webauthn_states(&self) -> Result<Vec<(String, String, String)>, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, kind, state FROM webauthn_state")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let mut states = Vec::new();
+        for row in rows {
+            states.push(row?);
+        }
+        Ok(states)
+    }
+
+    pub fn delete_webauthn_state(&self, key: &str) -> Result<(), AppError> {
+        self.conn
+            .execute("DELETE FROM webauthn_state WHERE key = ?1", params![key])?;
         Ok(())
     }
 }
@@ -295,5 +431,39 @@ impl IdentityStore for SqliteIdentityStore {
             });
         }
         identities
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_key_is_encrypted_at_rest() {
+        let path = std::env::temp_dir().join(format!("egov-key-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let db = Database::open(&path).unwrap();
+        let seed = [7u8; 32];
+        db.save_signing_seed(seed, b"correct passphrase").unwrap();
+        assert_eq!(
+            db.load_signing_seed(b"correct passphrase").unwrap(),
+            Some(seed)
+        );
+        assert_eq!(db.load_signing_seed(b"wrong passphrase").unwrap(), None);
+
+        // The raw stored value must be an encrypted blob, never the seed itself.
+        let raw: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'signing_key'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(raw.contains("ciphertext"));
+        assert!(!raw.contains(&hex::encode(seed)));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

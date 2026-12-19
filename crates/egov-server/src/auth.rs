@@ -1,9 +1,8 @@
 //! FIDO2 / WebAuthn passkey authentication for operators (POC).
 //!
 //! Operators register one or more passkeys and authenticate with them; a
-//! successful login yields an in-memory session token. Operators and their
-//! passkeys are persisted in SQLite, while challenge state and sessions live
-//! in memory for the lifetime of the process.
+//! successful login yields a session token. Operators, passkeys, sessions, and
+//! in-flight challenge state are persisted in SQLite.
 
 use std::collections::HashMap;
 
@@ -62,6 +61,25 @@ impl AuthState {
                 },
             );
         }
+        for (token, username) in db.load_sessions()? {
+            self.sessions.insert(token, username);
+        }
+        for (key, kind, state_json) in db.load_webauthn_states()? {
+            let username = key
+                .strip_prefix("reg:")
+                .or_else(|| key.strip_prefix("auth:"))
+                .unwrap_or(&key)
+                .to_string();
+            if kind == "registration"
+                && let Ok(state) = serde_json::from_str(&state_json)
+            {
+                self.pending_registrations.insert(username, state);
+            } else if kind == "authentication"
+                && let Ok(state) = serde_json::from_str(&state_json)
+            {
+                self.pending_authentications.insert(username, state);
+            }
+        }
         Ok(())
     }
 
@@ -73,7 +91,7 @@ impl AuthState {
         &mut self,
         username: &str,
         display_name: &str,
-    ) -> Result<CreationChallengeResponse, String> {
+    ) -> Result<(CreationChallengeResponse, String), String> {
         let operator = self
             .operators
             .entry(username.to_string())
@@ -98,9 +116,10 @@ impl AuthState {
             .webauthn
             .start_passkey_registration(user_uuid, username, display_name, exclude)
             .map_err(|err| err.to_string())?;
+        let state_json = serde_json::to_string(&state).map_err(|err| err.to_string())?;
         self.pending_registrations
             .insert(username.to_string(), state);
-        Ok(ccr)
+        Ok((ccr, state_json))
     }
 
     fn register_finish(
@@ -124,7 +143,10 @@ impl AuthState {
         Ok(())
     }
 
-    fn login_start(&mut self, username: &str) -> Result<RequestChallengeResponse, String> {
+    fn login_start(
+        &mut self,
+        username: &str,
+    ) -> Result<(RequestChallengeResponse, String), String> {
         let operator = self
             .operators
             .get(username)
@@ -136,9 +158,10 @@ impl AuthState {
             .webauthn
             .start_passkey_authentication(&operator.passkeys)
             .map_err(|err| err.to_string())?;
+        let state_json = serde_json::to_string(&state).map_err(|err| err.to_string())?;
         self.pending_authentications
             .insert(username.to_string(), state);
-        Ok(rcr)
+        Ok((rcr, state_json))
     }
 
     fn login_finish(
@@ -196,7 +219,11 @@ impl App {
         username: &str,
         display_name: &str,
     ) -> Result<CreationChallengeResponse, String> {
-        self.auth.register_start(username, display_name)
+        let (ccr, state_json) = self.auth.register_start(username, display_name)?;
+        if let Some(db) = &self.events_db {
+            let _ = db.save_webauthn_state(&format!("reg:{username}"), "registration", &state_json);
+        }
+        Ok(ccr)
     }
 
     pub fn auth_register_finish(
@@ -206,11 +233,19 @@ impl App {
     ) -> Result<(), String> {
         self.auth.register_finish(username, credential)?;
         self.persist_operator(username);
+        if let Some(db) = &self.events_db {
+            let _ = db.delete_webauthn_state(&format!("reg:{username}"));
+        }
         Ok(())
     }
 
     pub fn auth_login_start(&mut self, username: &str) -> Result<RequestChallengeResponse, String> {
-        self.auth.login_start(username)
+        let (rcr, state_json) = self.auth.login_start(username)?;
+        if let Some(db) = &self.events_db {
+            let _ =
+                db.save_webauthn_state(&format!("auth:{username}"), "authentication", &state_json);
+        }
+        Ok(rcr)
     }
 
     pub fn auth_login_finish(
@@ -220,6 +255,12 @@ impl App {
     ) -> Result<String, String> {
         let token = self.auth.login_finish(username, credential)?;
         self.persist_operator(username);
+        if let Some(db) = &self.events_db {
+            let _ = db.delete_webauthn_state(&format!("auth:{username}"));
+            if let Err(err) = db.save_session(&token, username) {
+                tracing::error!(%err, "failed to persist session");
+            }
+        }
         Ok(token)
     }
 

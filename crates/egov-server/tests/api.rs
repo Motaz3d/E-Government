@@ -413,3 +413,110 @@ async fn auth_page_renders() {
     assert!(html.contains("Passkey authentication"));
     assert!(html.contains("navigator.credentials.create"));
 }
+
+#[tokio::test]
+async fn key_rotation_keeps_old_credentials_valid() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let subject = IdentityId::derive("LU-1990-0001");
+
+    let issue1 = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({ "subject_id": subject.clone(), "type": "EducationalCertificate", "claims": { "n": 1 } }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &issue1, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    let credential_old = envelope.payload["credential"].clone();
+
+    let rotate = RequestEnvelope::new(actor(), "key.rotate", serde_json::json!({}));
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &rotate, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["issuance_keys"], 2);
+
+    let issue2 = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({ "subject_id": subject, "type": "EducationalCertificate", "claims": { "n": 2 } }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &issue2, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let credential_new = envelope.payload["credential"].clone();
+
+    // Both old and new credentials verify against the current + historical keys.
+    for credential in [credential_old, credential_new] {
+        let verify = RequestEnvelope::new(
+            actor(),
+            "certificate.verify",
+            serde_json::json!({ "credential": credential }),
+        );
+        let response = app
+            .clone()
+            .oneshot(post_json("/api/requests", &verify))
+            .await
+            .unwrap();
+        let envelope: ResponseEnvelope =
+            serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(envelope.payload["verified"], true);
+    }
+}
+
+#[tokio::test]
+async fn session_survives_restart() {
+    let db = std::env::temp_dir().join(format!("egov-session-{}.db", std::process::id()));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+
+    let token = {
+        let state = AppState::open(&db).unwrap();
+        let token = state.grant_session("operator1");
+        let app = router(state);
+        drop(app);
+        token
+    };
+
+    let app = router(AppState::open(&db).unwrap());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/auth/me")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(json["username"], "operator1");
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+}
