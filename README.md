@@ -59,6 +59,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 Endpoints: `/` overview, `/identities` civil registry, `/events` signed event log,
 `/healthz` status JSON, `POST /api/requests` request/response envelope API.
 
+## License
+[EUPL-1.2](LICENSE) — European Union Public Licence v1.2 (free/libre, strong copyleft, EU-governance friendly).
+
 ## Work from terminal
 ```bash
 cd ~/Documents/work/E-Government

@@ -6,6 +6,7 @@ members = ["crates/egov-core", "crates/egov-server"]
 version = "0.1.0"
 edition = "2024"
 authors = ["Motaz OMARIEN"]
+license = "EUPL-1.2"
 repository = "https://github.com/Motaz3d/E-Government"
 
 [workspace.dependencies]
