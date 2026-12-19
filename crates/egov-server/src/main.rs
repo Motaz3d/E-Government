@@ -1,3 +1,6 @@
+use std::net::SocketAddr;
+
+use egov_server::ratelimit::RateLimiter;
 use egov_server::{AppState, router};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -16,13 +19,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(3000);
     let db_path = std::env::var("EGOV_DB").unwrap_or_else(|_| "egov.db".to_string());
 
-    let app = router(AppState::open(&db_path)?);
+    let limiter = RateLimiter::from_env();
+    let app = router(AppState::open(&db_path)?).layer(axum::middleware::from_fn_with_state(
+        limiter,
+        egov_server::ratelimit::rate_limit,
+    ));
+
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!("listening on http://127.0.0.1:{port} (db: {db_path})");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 

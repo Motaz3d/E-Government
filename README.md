@@ -68,6 +68,7 @@ Environment:
 - `SEPA_CREDITOR_IBAN` / `SEPA_CREDITOR_NAME` — creditor details for the SEPA provider.
 - `SEPA_GATEWAY_URL` — optional gateway endpoint to submit the pain.001 XML.
 - `PSP_WEBHOOK_SECRET` — shared HMAC secret for signed PSP webhooks (`POST /payments/webhook`).
+- `RATE_LIMIT` / `RATE_LIMIT_WINDOW_SECS` — per-IP request rate limit (defaults 100 / 60s), applied in `main.rs`.
 
 API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identity.list`,
 `identity.link`, `event.list`, `event.get`, `event.verify`, `certificate.issue`,

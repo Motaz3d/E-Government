@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 pub mod auth;
 pub mod key;
+pub mod ratelimit;
 pub mod storage;
 pub mod templates;
 pub mod webhook;
