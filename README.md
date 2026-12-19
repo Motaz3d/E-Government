@@ -78,6 +78,8 @@ Modules: **civil registry** (identities), **certificates** (W3C Verifiable Crede
 **applications** (event-sourced administrative workflow: submitted → in_review → approved/rejected;
 approval auto-issues a `ServiceCertificate`).
 
+SBOM: CI generates CycloneDX JSON (`cargo cyclonedx`) and uploads it as an artifact.
+
 Passkey auth (`/auth` page): `POST /auth/register/start`, `POST /auth/register/finish/{username}`,
 `POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`.
 
