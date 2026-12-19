@@ -763,3 +763,76 @@ async fn certificate_revoke_invalidates_verification() {
     let html = body_string(response).await;
     assert!(html.contains("revoked"));
 }
+
+#[tokio::test]
+async fn status_list_marks_revoked_credential() {
+    let state = AppState::new();
+    let token = session(&state);
+    let app = router(state);
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let subject = IdentityId::derive("LU-1990-0001");
+
+    let issue1 = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({ "subject_id": subject, "type": "EducationalCertificate", "claims": { "n": 1 } }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &issue1, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    let id1 = envelope.payload["credential"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let issue2 = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({ "subject_id": IdentityId::derive("LU-1990-0001"), "type": "EducationalCertificate", "claims": { "n": 2 } }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &issue2, &token))
+        .await
+        .unwrap();
+
+    let revoke = RequestEnvelope::new(
+        actor(),
+        "certificate.revoke",
+        serde_json::json!({ "credential_id": id1 }),
+    );
+    let _ = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &revoke, &token))
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(
+            Request::get("/certificates/status-list")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    let status_list = &json["status_list"];
+    assert_eq!(status_list["size"], 2);
+    assert_eq!(status_list["statusPurpose"], "revocation");
+    assert_eq!(status_list["proof"]["type"], "Ed25519Signature2020");
+    // index 0 revoked (bit 0 set), index 1 active (bit 1 clear) -> 0b1000_0000 -> "gA"
+    assert_eq!(status_list["encodedList"], "gA");
+}

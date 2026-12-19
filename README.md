@@ -67,7 +67,8 @@ Environment:
 
 API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identity.list`,
 `identity.link`, `event.list`, `event.get`, `event.verify`, `certificate.issue`,
-`certificate.list`, `certificate.verify`, `certificate.revoke`, `application.submit`,
+`certificate.list`, `certificate.verify`, `certificate.status_list`, `certificate.revoke`,
+`application.submit`,
 `application.transition`, `application.get`, `application.list`, `key.rotate`.
 Every request is recorded as an `audit.request` event.
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
@@ -82,6 +83,8 @@ Modules: **civil registry** (identities), **certificates** (W3C Verifiable Crede
 approval auto-issues a `ServiceCertificate`).
 
 SBOM: CI generates CycloneDX JSON (`cargo cyclonedx`) and uploads it as an artifact.
+
+Docs: [compliance mapping](docs/compliance.md) · [funding dossier](docs/funding.md).
 
 Passkey auth (`/auth` page): `POST /auth/register/start`, `POST /auth/register/finish/{username}`,
 `POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`.

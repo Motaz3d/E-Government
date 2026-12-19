@@ -18,7 +18,10 @@ use egov_core::event_log::{EventLog, LogError};
 use egov_core::identity::{
     Identity, IdentityError, IdentityId, IdentityStore, InMemoryIdentityStore,
 };
-use egov_core::vc::{Credential, ISSUER_DID, SignedCredential};
+use egov_core::vc::{
+    Credential, ISSUER_DID, SignedCredential, SignedStatusList, StatusList2021,
+    build_revocation_list,
+};
 use maud::Markup;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -340,6 +343,9 @@ impl App {
                     }
                 }
             }
+            "certificate.status_list" => {
+                ResponseEnvelope::ok(request, json!({ "status_list": self.build_status_list() }))
+            }
             "certificate.revoke" => {
                 let Some(credential_id) =
                     request.payload.get("credential_id").and_then(Value::as_str)
@@ -604,6 +610,38 @@ impl App {
             .collect()
     }
 
+    /// Indices of revoked credentials within the issuance order.
+    pub fn revoked_indices(&self) -> HashSet<usize> {
+        let revoked = self.revoked_credential_ids();
+        self.issued_credentials()
+            .iter()
+            .enumerate()
+            .filter(|(_, credential)| revoked.contains(&credential.credential.id))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Build and sign the StatusList2021 revocation list.
+    pub fn build_status_list(&self) -> SignedStatusList {
+        let credentials = self.issued_credentials();
+        let size = credentials.len();
+        let revoked_indices = self.revoked_indices();
+        let status_list = StatusList2021 {
+            id: format!("{ISSUER_DID}/status/revocation"),
+            status_purpose: "revocation".to_string(),
+            encoded_list: build_revocation_list(size, &revoked_indices),
+            size,
+            issuer: IdentityId::parse(ISSUER_DID).expect("static issuer DID"),
+            issuance_date: Utc::now(),
+        };
+        SignedStatusList::issue(
+            status_list,
+            self.issuance_keys
+                .last()
+                .expect("at least one issuance key"),
+        )
+    }
+
     /// Project all administrative applications from the event log.
     pub fn applications(&self) -> Vec<Application> {
         Application::project(self.log.events())
@@ -675,6 +713,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events", get(events_page))
         .route("/events/table", get(events_table_fragment))
         .route("/certificates", get(certificates_page))
+        .route("/certificates/status-list", get(status_list))
         .route("/auth", get(auth_page))
         .route("/auth/register/start", post(auth::register_start))
         .route(
@@ -756,6 +795,11 @@ async fn certificates_page(State(state): State<AppState>) -> Html<String> {
     let (credentials, revoked) =
         state.with(|app| (app.issued_credentials(), app.revoked_credential_ids()));
     page(templates::certificates(&credentials, &revoked))
+}
+
+async fn status_list(State(state): State<AppState>) -> Json<Value> {
+    let status_list = state.with(|app| app.build_status_list());
+    Json(json!({ "status_list": status_list }))
 }
 
 async fn auth_page() -> Html<String> {
