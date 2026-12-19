@@ -773,6 +773,20 @@ impl App {
                         format!("unknown grantee {grantee}"),
                     );
                 }
+                if let Some(delegate_raw) =
+                    request.payload.get("delegate_id").and_then(Value::as_str)
+                {
+                    let delegate = match IdentityId::parse(delegate_raw) {
+                        Ok(delegate) => delegate,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    };
+                    if !self.delegated(&subject, &delegate, "consent") {
+                        return ResponseEnvelope::rejected(
+                            request,
+                            "no active delegation for consent",
+                        );
+                    }
+                }
                 let scope: Vec<String> = request
                     .payload
                     .get("scope")
@@ -928,6 +942,20 @@ impl App {
                     Ok(subject) => subject,
                     Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
                 };
+                if let Some(delegate_raw) =
+                    request.payload.get("delegate_id").and_then(Value::as_str)
+                {
+                    let delegate = match IdentityId::parse(delegate_raw) {
+                        Ok(delegate) => delegate,
+                        Err(err) => return ResponseEnvelope::rejected(request, err.to_string()),
+                    };
+                    if !self.delegated(&subject, &delegate, "wallet") {
+                        return ResponseEnvelope::rejected(
+                            request,
+                            "no active delegation for wallet",
+                        );
+                    }
+                }
                 let Some(credential_id) =
                     request.payload.get("credential_id").and_then(Value::as_str)
                 else {
@@ -1969,6 +1997,57 @@ impl App {
                     json!({ "recorded": true, "revoked_credentials": credential_ids.len() }),
                 )
             }
+            "lifeevent.retirement" => {
+                let Some(registry_key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.registry_key is required");
+                };
+                let subject = IdentityId::derive(registry_key);
+                if self.identities.get(&subject).is_none()
+                    && let Err(err) =
+                        self.register_identity(registry_key, registry_key, &request.actor)
+                {
+                    return ResponseEnvelope::rejected(request, err.to_string());
+                }
+                let credential = self.issue_credential(
+                    subject.clone(),
+                    "RetirementCertificate",
+                    json!({ "status": "retired" }),
+                    &request.actor,
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "identity": subject, "credential": credential }),
+                )
+            }
+            "lifeevent.tax_year" => {
+                let Some(registry_key) =
+                    request.payload.get("registry_key").and_then(Value::as_str)
+                else {
+                    return ResponseEnvelope::rejected(request, "payload.registry_key is required");
+                };
+                let Some(year) = request.payload.get("year").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.year is required");
+                };
+                let subject = IdentityId::derive(registry_key);
+                if self.identities.get(&subject).is_none()
+                    && let Err(err) =
+                        self.register_identity(registry_key, registry_key, &request.actor)
+                {
+                    return ResponseEnvelope::rejected(request, err.to_string());
+                }
+                let credential = self.issue_credential(
+                    subject.clone(),
+                    "TaxStatement",
+                    json!({ "year": year, "status": "filed" }),
+                    &request.actor,
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "identity": subject, "credential": credential }),
+                )
+            }
             other => ResponseEnvelope::rejected(request, format!("unknown action: {other}")),
         }
     }
@@ -2150,6 +2229,8 @@ fn is_sensitive(action: &str) -> bool {
             | "lifeevent.marriage"
             | "lifeevent.relocation"
             | "lifeevent.death"
+            | "lifeevent.retirement"
+            | "lifeevent.tax_year"
             | "totp.enroll"
             | "notification.send"
             | "payment.initiate"
