@@ -28,6 +28,7 @@ use egov_core::payment::{
     Payment, PaymentProvider, PaymentRequest, PaymentStatus, Transfer, available_balance, balance,
     build_sepa_credit_transfer_xml,
 };
+use egov_core::rbac::Role;
 use egov_core::service::Service;
 use egov_core::vc::{
     Credential, Disclosure, ISSUER_DID, SignedCredential, SignedDisclosure, SignedStatusList,
@@ -277,6 +278,13 @@ impl App {
         let identities = Box::new(SqliteIdentityStore::open(path.as_ref())?);
         let mut auth = AuthState::new();
         auth.load(&db)?;
+        if let Ok(admin) = std::env::var("EGOV_BOOTSTRAP_ADMIN") {
+            let admin = admin.trim();
+            if !admin.is_empty() && !auth.has_role(admin) {
+                auth.set_role(admin, Role::Admin);
+                db.save_role(admin, Role::Admin.as_str())?;
+            }
+        }
         Ok(Self {
             identities,
             log,
@@ -329,24 +337,38 @@ impl App {
         self.handle_with_auth(request, None)
     }
 
-    /// Handle a request envelope, enforcing a valid session for sensitive actions.
+    /// Handle a request envelope, enforcing a valid session for sensitive
+    /// actions and the operator's role for staff actions.
     pub fn handle_with_auth(
         &mut self,
         request: &RequestEnvelope,
         session: Option<&str>,
     ) -> ResponseEnvelope {
-        let authorized = !is_sensitive(&request.action)
-            || session.is_some_and(|token| self.auth.session(token).is_some());
-        let response = if authorized {
-            self.dispatch(request, session)
-        } else {
-            ResponseEnvelope::unauthorized(request)
+        let operator = session.and_then(|token| self.auth.session(token).map(str::to_string));
+        let role = operator.as_deref().map(|username| self.auth.role(username));
+        let response = match role {
+            Some(role) if is_sensitive(&request.action) && !role.allows(&request.action) => {
+                ResponseEnvelope::forbidden(
+                    request,
+                    format!(
+                        "role {} is not allowed to perform {}",
+                        role.as_str(),
+                        request.action
+                    ),
+                )
+            }
+            Some(_) => self.dispatch(request, session),
+            None if !is_sensitive(&request.action) => self.dispatch(request, None),
+            None => ResponseEnvelope::unauthorized(request),
         };
-        self.append_event(
-            "audit.request",
-            request.actor.clone(),
-            json!({ "action": request.action, "status": response.status }),
-        );
+        let mut audit = json!({ "action": request.action, "status": response.status });
+        if let Some(username) = operator {
+            audit["operator"] = json!(username);
+        }
+        if let Some(role) = role {
+            audit["role"] = json!(role.as_str());
+        }
+        self.append_event("audit.request", request.actor.clone(), audit);
         response
     }
 
@@ -419,6 +441,42 @@ impl App {
                     json!({ "operator": username, "identity": identity }),
                 );
                 ResponseEnvelope::ok(request, json!({ "linked": true, "identity": identity }))
+            }
+            "operator.list" => {
+                let operators: Vec<Value> = self
+                    .auth
+                    .operator_roles()
+                    .into_iter()
+                    .map(|(username, role)| json!({ "username": username, "role": role.as_str() }))
+                    .collect();
+                ResponseEnvelope::ok(request, json!({ "operators": operators }))
+            }
+            "operator.role_set" => {
+                let Some(username) = request.payload.get("username").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.username is required");
+                };
+                let Some(raw_role) = request.payload.get("role").and_then(Value::as_str) else {
+                    return ResponseEnvelope::rejected(request, "payload.role is required");
+                };
+                let Some(role) = Role::parse(raw_role) else {
+                    return ResponseEnvelope::rejected(
+                        request,
+                        format!("unknown role {}", raw_role),
+                    );
+                };
+                let by = session
+                    .and_then(|token| self.auth.session(token))
+                    .map(str::to_string);
+                self.set_role(username, role);
+                self.append_event(
+                    "operator.role_set",
+                    request.actor.clone(),
+                    json!({ "username": username, "role": role.as_str(), "by": by }),
+                );
+                ResponseEnvelope::ok(
+                    request,
+                    json!({ "username": username, "role": role.as_str() }),
+                )
             }
             "event.list" => {
                 let events = self.log.events();
@@ -3017,6 +3075,8 @@ fn is_sensitive(action: &str) -> bool {
             | "payment.commit"
             | "payment.release"
             | "key.rotate"
+            | "operator.role_set"
+            | "operator.list"
     )
 }
 
@@ -3034,6 +3094,11 @@ impl AppState {
         self.with(|app| app.grant_session(username))
     }
 
+    /// Grant a session token for a username acting with an explicit role.
+    pub fn grant_session_as(&self, username: impl Into<String>, role: Role) -> String {
+        self.with(|app| app.grant_session_as(username, role))
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut App) -> T) -> T {
         let mut guard = self
             .0
@@ -3045,8 +3110,32 @@ impl AppState {
 
 impl App {
     /// Grant a session token, persisting it when running against a database.
+    ///
+    /// A username without a recorded role is bootstrapped as admin (used by
+    /// tests and administrative flows); use `grant_session_as` to grant a
+    /// session with an explicit role.
     pub fn grant_session(&mut self, username: impl Into<String>) -> String {
         let username = username.into();
+        if !self.auth.has_role(&username) {
+            self.set_role(&username, Role::Admin);
+        }
+        self.issue_session(username)
+    }
+
+    /// Grant a session token for a username acting with an explicit role.
+    pub fn grant_session_as(&mut self, username: impl Into<String>, role: Role) -> String {
+        let username = username.into();
+        self.set_role(&username, role);
+        self.issue_session(username)
+    }
+
+    /// Record a role for an operator in memory and, when persistent, in SQLite.
+    pub fn set_role(&mut self, username: &str, role: Role) {
+        self.auth.set_role(username, role);
+        self.persist_role(username);
+    }
+
+    fn issue_session(&mut self, username: String) -> String {
         let token = self.auth.grant_session(username.clone());
         if let Some(db) = &self.events_db
             && let Err(err) = db.save_session(&token, &username)

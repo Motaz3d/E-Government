@@ -17,6 +17,7 @@ pub mod identity;
 pub mod notify;
 pub mod otp;
 pub mod payment;
+pub mod rbac;
 pub mod service;
 pub mod timestamp;
 pub mod vc;

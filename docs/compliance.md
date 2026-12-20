@@ -27,6 +27,7 @@ targets. This is a living document; each row is traceable to code.
 | Key rotation | crypto agility | — | Art. 21(2)(c) | A.10.1.2 | — |
 | WebAuthn/passkeys | strong user auth, wallet binding | Art. 32 | Art. 21 | A.9.4 access control | — |
 | Operator → civil identity link | PID binding (wallet) | Art. 5(1)(b) purpose limitation | — | A.9.2 | — |
+| Role-based access control (`egov-core::rbac`) | trusted service roles | Art. 32 least privilege | Art. 21(2)(e) | A.9.2, A.9.4, A.5.15 | — |
 | Verifiable Credentials | QEAA issuance/verification | Art. 5(1)(c) minimisation | — | A.8.2 classification | — |
 | StatusList2021 revocation | status of PID/QEAA | Art. 17 right to erasure (analog) | — | — | — |
 | Administrative applications | trust service workflows | Art. 5(1)(b) | — | A.12 logging | 3.3.2 labels/instructions |
@@ -37,6 +38,7 @@ targets. This is a living document; each row is traceable to code.
 
 - **Audit by construction:** every mutation is a signed, hash-chained event (ISO 27001 A.12.4, GDPR Art. 5(2), NIS2 Art. 21).
 - **Strong auth by default:** WebAuthn/FIDO2 passkeys (PSD2 SCA, eIDAS 2.0).
+- **Least privilege:** operators hold a role (`citizen`, `registrar`, `officer`, `issuer`, `auditor`, `admin`); staff actions outside the role return `forbidden`, and every role change is a signed `operator.role_set` event (ISO 27001 A.5.15, A.9.2).
 - **Memory safety:** Rust (CRA secure-by-design).
 - **Data minimisation:** only a truncated SHA-256 digest of the registry key is stored, never the key.
 - **Supply chain:** CycloneDX SBOM generated in CI (NIS2/CRA).

@@ -2,6 +2,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use egov_core::envelope::{RequestEnvelope, ResponseEnvelope, Status};
 use egov_core::identity::IdentityId;
+use egov_core::rbac::Role;
 use egov_server::{AppState, router};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
@@ -2776,4 +2777,293 @@ async fn document_verify_qr() {
         .unwrap();
     let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
     assert_eq!(envelope.payload["verified"], true);
+}
+
+// --- role-based access control -------------------------------------------
+
+#[tokio::test]
+async fn citizen_role_is_denied_staff_actions() {
+    let state = AppState::new();
+    let token = state.grant_session_as("citizen1", Role::Citizen);
+    let app = router(state);
+
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Forbidden);
+    assert!(
+        envelope.payload["reason"]
+            .as_str()
+            .unwrap()
+            .contains("citizen")
+    );
+
+    // Citizen actions stay available to any authenticated operator.
+    let notify = RequestEnvelope::new(
+        actor(),
+        "notification.send",
+        serde_json::json!({ "channel": "sms", "to": "+352600000000", "message": "hello" }),
+    );
+    let response = app
+        .oneshot(post_json_auth("/api/requests", &notify, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+}
+
+#[tokio::test]
+async fn registrar_can_register_identities_but_not_issue_certificates() {
+    let state = AppState::new();
+    let token = state.grant_session_as("registrar1", Role::Registrar);
+    let app = router(state);
+
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let subject = IdentityId::derive("LU-1990-0001");
+    let issue = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({
+            "subject_id": subject,
+            "type": "ResidenceCertificate",
+            "claims": {}
+        }),
+    );
+    let response = app
+        .oneshot(post_json_auth("/api/requests", &issue, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Forbidden);
+}
+
+#[tokio::test]
+async fn admin_assigns_role_and_it_is_enforced() {
+    let state = AppState::new();
+    let admin = session(&state);
+    let app = router(state.clone());
+
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &admin))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let set_role = RequestEnvelope::new(
+        actor(),
+        "operator.role_set",
+        serde_json::json!({ "username": "issuer1", "role": "issuer" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &set_role, &admin))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    assert_eq!(envelope.payload["role"], "issuer");
+
+    // issuer1 already has a recorded role, so a granted session keeps it.
+    let issuer = state.grant_session("issuer1");
+    let subject = IdentityId::derive("LU-1990-0001");
+    let issue = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({ "subject_id": subject, "type": "ResidenceCertificate", "claims": {} }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &issue, &issuer))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let register_again = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0002", "display_name": "Grace" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register_again, &issuer))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Forbidden);
+
+    // The role change is part of the signed audit trail.
+    let events = RequestEnvelope::new(actor(), "event.list", serde_json::json!({}));
+    let response = app
+        .oneshot(post_json("/api/requests", &events))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert!(
+        envelope.payload["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "operator.role_set")
+    );
+}
+
+#[tokio::test]
+async fn operator_role_set_requires_admin() {
+    let state = AppState::new();
+    let token = state.grant_session_as("registrar1", Role::Registrar);
+    let app = router(state);
+
+    let escalate = RequestEnvelope::new(
+        actor(),
+        "operator.role_set",
+        serde_json::json!({ "username": "registrar1", "role": "admin" }),
+    );
+    let response = app
+        .oneshot(post_json_auth("/api/requests", &escalate, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Forbidden);
+}
+
+#[tokio::test]
+async fn auditor_lists_operators_but_cannot_change_roles() {
+    let state = AppState::new();
+    let admin = session(&state);
+    let auditor = state.grant_session_as("auditor1", Role::Auditor);
+    let app = router(state);
+
+    let set_role = RequestEnvelope::new(
+        actor(),
+        "operator.role_set",
+        serde_json::json!({ "username": "officer1", "role": "officer" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &set_role, &admin))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let list = RequestEnvelope::new(actor(), "operator.list", serde_json::json!({}));
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &list, &auditor))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    let operators = envelope.payload["operators"].as_array().unwrap();
+    let role_of = |name: &str| {
+        operators
+            .iter()
+            .find(|entry| entry["username"] == name)
+            .map(|entry| entry["role"].clone())
+    };
+    assert_eq!(role_of("auditor1"), Some(serde_json::json!("auditor")));
+    assert_eq!(role_of("officer1"), Some(serde_json::json!("officer")));
+    assert_eq!(role_of("operator1"), Some(serde_json::json!("admin")));
+
+    let set_role = RequestEnvelope::new(
+        actor(),
+        "operator.role_set",
+        serde_json::json!({ "username": "auditor1", "role": "admin" }),
+    );
+    let response = app
+        .oneshot(post_json_auth("/api/requests", &set_role, &auditor))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Forbidden);
+}
+
+#[tokio::test]
+async fn operator_role_set_rejects_unknown_role() {
+    let state = AppState::new();
+    let admin = session(&state);
+    let app = router(state);
+
+    let set_role = RequestEnvelope::new(
+        actor(),
+        "operator.role_set",
+        serde_json::json!({ "username": "officer1", "role": "superuser" }),
+    );
+    let response = app
+        .oneshot(post_json_auth("/api/requests", &set_role, &admin))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Rejected);
+}
+
+#[tokio::test]
+async fn operator_roles_survive_restart() {
+    let db = std::env::temp_dir().join(format!("egov-roles-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    let state = AppState::open(&db).unwrap();
+    let token = state.grant_session_as("registrar1", Role::Registrar);
+    drop(state);
+
+    let app = router(AppState::open(&db).unwrap());
+    let register = RequestEnvelope::new(
+        actor(),
+        "identity.register",
+        serde_json::json!({ "registry_key": "LU-1990-0001", "display_name": "Ada" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &register, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let issue = RequestEnvelope::new(
+        actor(),
+        "certificate.issue",
+        serde_json::json!({
+            "subject_id": IdentityId::derive("LU-1990-0001"),
+            "type": "ResidenceCertificate",
+            "claims": {}
+        }),
+    );
+    let response = app
+        .oneshot(post_json_auth("/api/requests", &issue, &token))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Forbidden);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
+    }
 }

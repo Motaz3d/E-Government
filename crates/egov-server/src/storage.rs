@@ -108,6 +108,10 @@ impl Database {
                 operator TEXT PRIMARY KEY,
                 identity TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS operator_roles (
+                username TEXT PRIMARY KEY,
+                role TEXT NOT NULL
+            );
             "#,
         )
     }
@@ -350,6 +354,29 @@ impl Database {
             links.push(row?);
         }
         Ok(links)
+    }
+
+    // --- operator roles ---
+
+    pub fn save_role(&self, username: &str, role: &str) -> Result<(), AppError> {
+        self.conn.execute(
+            "INSERT INTO operator_roles (username, role) VALUES (?1, ?2)
+             ON CONFLICT(username) DO UPDATE SET role = excluded.role",
+            params![username, role],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_roles(&self) -> Result<Vec<(String, String)>, AppError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT username, role FROM operator_roles")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut roles = Vec::new();
+        for row in rows {
+            roles.push(row?);
+        }
+        Ok(roles)
     }
 }
 

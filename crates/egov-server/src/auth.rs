@@ -11,6 +11,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use egov_core::identity::IdentityId;
+use egov_core::rbac::Role;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use webauthn_rs::prelude::*;
@@ -32,6 +33,8 @@ pub struct AuthState {
     sessions: HashMap<String, String>,
     /// Operator username -> linked civil identity.
     links: HashMap<String, IdentityId>,
+    /// Operator username -> role; operators without an entry are citizens.
+    roles: HashMap<String, Role>,
 }
 
 impl AuthState {
@@ -48,6 +51,7 @@ impl AuthState {
             pending_authentications: HashMap::new(),
             sessions: HashMap::new(),
             links: HashMap::new(),
+            roles: HashMap::new(),
         }
     }
 
@@ -74,6 +78,11 @@ impl AuthState {
                 self.links.insert(operator, id);
             }
         }
+        for (username, raw_role) in db.load_roles()? {
+            if let Some(role) = Role::parse(&raw_role) {
+                self.roles.insert(username, role);
+            }
+        }
         for (key, kind, state_json) in db.load_webauthn_states()? {
             let username = key
                 .strip_prefix("reg:")
@@ -95,6 +104,40 @@ impl AuthState {
 
     pub(crate) fn operator(&self, username: &str) -> Option<&Operator> {
         self.operators.get(username)
+    }
+
+    /// The role of an operator; operators without an explicit role are citizens.
+    pub(crate) fn role(&self, username: &str) -> Role {
+        self.roles.get(username).copied().unwrap_or(Role::Citizen)
+    }
+
+    /// Whether an operator has an explicitly recorded role.
+    pub(crate) fn has_role(&self, username: &str) -> bool {
+        self.roles.contains_key(username)
+    }
+
+    pub(crate) fn set_role(&mut self, username: &str, role: Role) {
+        self.roles.insert(username.to_string(), role);
+    }
+
+    /// All known operators (registered passkeys or assigned roles) with their
+    /// role, sorted by username.
+    pub(crate) fn operator_roles(&self) -> Vec<(String, Role)> {
+        let mut names: Vec<String> = self
+            .operators
+            .keys()
+            .chain(self.roles.keys())
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .map(|name| {
+                let role = self.role(&name);
+                (name, role)
+            })
+            .collect()
     }
 
     pub(crate) fn link_identity(&mut self, username: &str, identity: IdentityId) {
@@ -165,6 +208,11 @@ impl AuthState {
             .get_mut(username)
             .ok_or_else(|| "unknown operator".to_string())?;
         operator.passkeys.push(passkey);
+        // Bootstrap: the very first operator registered on a fresh platform is
+        // its administrator; everyone else starts as a citizen.
+        if self.roles.is_empty() && self.operators.len() == 1 {
+            self.roles.insert(username.to_string(), Role::Admin);
+        }
         Ok(())
     }
 
@@ -258,6 +306,9 @@ impl App {
     ) -> Result<(), String> {
         self.auth.register_finish(username, credential)?;
         self.persist_operator(username);
+        if self.auth.has_role(username) {
+            self.persist_role(username);
+        }
         if let Some(db) = &self.events_db {
             let _ = db.delete_webauthn_state(&format!("reg:{username}"));
         }
@@ -314,6 +365,16 @@ impl App {
             &passkeys,
         ) {
             tracing::error!(%err, "failed to persist operator");
+        }
+    }
+
+    /// Persist the operator's current role when running against a database.
+    pub(crate) fn persist_role(&self, username: &str) {
+        let Some(db) = &self.events_db else {
+            return;
+        };
+        if let Err(err) = db.save_role(username, self.auth.role(username).as_str()) {
+            tracing::error!(%err, "failed to persist operator role");
         }
     }
 }

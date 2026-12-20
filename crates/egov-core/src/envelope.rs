@@ -40,6 +40,7 @@ pub enum Status {
     Rejected,
     NotFound,
     Unauthorized,
+    Forbidden,
     Error,
 }
 
@@ -78,6 +79,16 @@ impl ResponseEnvelope {
             request.id,
             Status::Unauthorized,
             serde_json::json!({ "reason": "a valid session is required for this action" }),
+        )
+    }
+
+    /// The session is valid but the operator's role is not allowed to perform
+    /// the action.
+    pub fn forbidden(request: &RequestEnvelope, reason: impl Into<String>) -> Self {
+        Self::new(
+            request.id,
+            Status::Forbidden,
+            serde_json::json!({ "reason": reason.into() }),
         )
     }
 

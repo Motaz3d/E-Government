@@ -63,6 +63,7 @@ Endpoints: `/` overview, `/identities` civil registry, `/applications` administr
 Environment:
 - `EGOV_DB` — SQLite database path (default `egov.db`; identities, signed events, operators, sessions).
 - `EGOV_KEY_PASSPHRASE` — passphrase for at-rest encryption of signing keys (Argon2id + AES-256-GCM).
+- `EGOV_BOOTSTRAP_ADMIN` — operator username promoted to `admin` on startup when it has no recorded role (bootstrap for existing deployments; the first passkey operator registered on a fresh database becomes `admin` automatically).
 - `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGIN` — WebAuthn relying party (defaults `localhost` / `http://localhost:3000`).
 - `PAYMENT_PROVIDER` — `mock` (default) | `sepa` (ISO 20022 pain.001 + IBAN validation) | `psd2` (skeleton) | `stripe` (PaymentIntent, test mode).
 - `SEPA_CREDITOR_IBAN` / `SEPA_CREDITOR_NAME` — creditor details for the SEPA provider.
@@ -87,16 +88,27 @@ API actions (`POST /api/requests`): `identity.register`, `identity.get`, `identi
 `lifeevent.birth`, `lifeevent.marriage`, `lifeevent.relocation`, `lifeevent.death`,
 `lifeevent.retirement`, `lifeevent.tax_year`,
 `totp.enroll`, `totp.verify`, `notification.send`, `payment.initiate`, `payment.settle`,
-`payment.refund`, `payment.transfer`, `payment.split`, `payment.credit`, `payment.reserve`, `payment.commit`, `payment.release`, `transfer.list`, `ledger.balance`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`.
-Every request is recorded as an `audit.request` event.
+`payment.refund`, `payment.transfer`, `payment.split`, `payment.credit`, `payment.reserve`, `payment.commit`, `payment.release`, `transfer.list`, `ledger.balance`, `payment.get`, `payment.list`, `payment.reconcile`, `payment.export`, `key.rotate`,
+`operator.list`, `operator.role_set`.
+Every request is recorded as an `audit.request` event (with the acting operator and role when authenticated).
 Sensitive actions (`identity.register`, `identity.link`, `certificate.issue`,
 `certificate.revoke`, `application.submit`, `application.transition`, `consent.grant`,
 `consent.revoke`, `wallet.disclose`, `service.register`, `document.sign`, `document.sign_self`,
 `document.rfc3161`, `key.enroll`, `key.revoke`, `key.rotate_citizen`,
 `delegation.grant`, `delegation.revoke`, `lifeevent.birth`, `lifeevent.marriage`,
 `lifeevent.relocation`, `lifeevent.death`, `lifeevent.retirement`, `lifeevent.tax_year`, `totp.enroll`,
-`notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `payment.transfer`, `payment.split`, `payment.credit`, `payment.reserve`, `payment.commit`, `payment.release`, `key.rotate`)
+`notification.send`, `payment.initiate`, `payment.settle`, `payment.refund`, `payment.transfer`, `payment.split`, `payment.credit`, `payment.reserve`, `payment.commit`, `payment.release`, `key.rotate`,
+`operator.list`, `operator.role_set`)
 require an `Authorization: Bearer <session>` header.
+
+Roles (RBAC, `egov-core::rbac`): every authenticated operator has a role — `citizen`
+(default; consent, wallet, payments, delegations, life events, notifications, TOTP),
+`registrar` (`identity.register`, `identity.link`), `officer` (`application.transition`),
+`issuer` (`certificate.issue`, `certificate.revoke`, `service.register`),
+`auditor` (`operator.list`), or `admin` (everything, including `operator.role_set` and
+`key.rotate`). Actions outside the caller's role return status `forbidden`. Roles are
+assigned by an admin through `operator.role_set` (`{ "username": ..., "role": ... }`),
+recorded in the signed event log as `operator.role_set`, and persisted in SQLite.
 
 Web UI: `/applications` has a submit form and per-row workflow buttons (uses the session
 token from `/auth`); `/certificates` shows each credential's status (active / revoked);
@@ -106,7 +118,8 @@ Modules: **civil registry** (identities), **certificates** (W3C Verifiable Crede
 **applications** (event-sourced administrative workflow: submitted → in_review → approved/rejected;
 approval auto-issues a `ServiceCertificate`), **consent** (purpose/period-scoped data sharing),
 **wallet** (per-subject credentials + selective disclosure), **payments** (PSP adapter — mock provider now,
-SEPA Instant / PSD2 / Stripe next), **TOTP** (RFC 6238) and **notifications** (SMS/email/push channels).
+SEPA Instant / PSD2 / Stripe next), **TOTP** (RFC 6238), **notifications** (SMS/email/push channels)
+and **roles** (RBAC for operators: registrar / officer / issuer / auditor / admin).
 
 SBOM: CI generates CycloneDX JSON (`cargo cyclonedx`) and uploads it as an artifact.
 
