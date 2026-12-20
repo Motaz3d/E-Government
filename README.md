@@ -109,10 +109,14 @@ Roles (RBAC, `egov-core::rbac`): every authenticated operator has a role — `ci
 `key.rotate`). Actions outside the caller's role return status `forbidden`. Roles are
 assigned by an admin through `operator.role_set` (`{ "username": ..., "role": ... }`),
 recorded in the signed event log as `operator.role_set`, and persisted in SQLite.
+`GET /auth/me` reports the caller's `role`, and `operator.list` entries carry
+`registered` (whether the operator has registered a passkey yet).
 
 Web UI: `/applications` has a submit form and per-row workflow buttons (uses the session
 token from `/auth`); `/certificates` shows each credential's status (active / revoked);
-`/wallet` lists a subject's credentials by DID.
+`/wallet` lists a subject's credentials by DID; `/operators` lists operators with their
+roles and lets an admin assign roles — including pre-provisioning a username before its
+passkey is registered (invitation path: the assigned role applies on registration).
 
 Modules: **civil registry** (identities), **certificates** (W3C Verifiable Credentials),
 **applications** (event-sourced administrative workflow: submitted → in_review → approved/rejected;
@@ -126,7 +130,8 @@ SBOM: CI generates CycloneDX JSON (`cargo cyclonedx`) and uploads it as an artif
 Docs: [compliance](docs/compliance.md) · [funding](docs/funding.md) · [payment runbook](docs/payment-runbook.md) · [audit readiness](docs/audit-readiness.md).
 
 Passkey auth (`/auth` page): `POST /auth/register/start`, `POST /auth/register/finish/{username}`,
-`POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`.
+`POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`
+(returns the operator's `username`, `role`, and `linked_identity`).
 
 Manual browser test (passkeys require a real authenticator):
 1. `cargo run -p egov-server` then open http://localhost:3000/auth

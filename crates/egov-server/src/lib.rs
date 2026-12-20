@@ -445,9 +445,15 @@ impl App {
             "operator.list" => {
                 let operators: Vec<Value> = self
                     .auth
-                    .operator_roles()
+                    .operator_directory()
                     .into_iter()
-                    .map(|(username, role)| json!({ "username": username, "role": role.as_str() }))
+                    .map(|(username, role, registered)| {
+                        json!({
+                            "username": username,
+                            "role": role.as_str(),
+                            "registered": registered,
+                        })
+                    })
                     .collect();
                 ResponseEnvelope::ok(request, json!({ "operators": operators }))
             }
@@ -3166,6 +3172,7 @@ pub fn router(state: AppState) -> Router {
         .route("/events/table", get(events_table_fragment))
         .route("/certificates", get(certificates_page))
         .route("/certificates/status-list", get(status_list))
+        .route("/operators", get(operators_page))
         .route("/auth", get(auth_page))
         .route("/auth/register/start", post(auth::register_start))
         .route(
@@ -3301,6 +3308,10 @@ async fn certificates_page(State(state): State<AppState>) -> Html<String> {
 async fn status_list(State(state): State<AppState>) -> Json<Value> {
     let status_list = state.with(|app| app.build_status_list());
     Json(json!({ "status_list": status_list }))
+}
+
+async fn operators_page() -> Html<String> {
+    page(templates::operators(&Role::ALL))
 }
 
 async fn auth_page() -> Html<String> {

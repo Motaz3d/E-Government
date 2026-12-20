@@ -121,8 +121,8 @@ impl AuthState {
     }
 
     /// All known operators (registered passkeys or assigned roles) with their
-    /// role, sorted by username.
-    pub(crate) fn operator_roles(&self) -> Vec<(String, Role)> {
+    /// role and whether a passkey has been registered, sorted by username.
+    pub(crate) fn operator_directory(&self) -> Vec<(String, Role, bool)> {
         let mut names: Vec<String> = self
             .operators
             .keys()
@@ -135,7 +135,11 @@ impl AuthState {
             .into_iter()
             .map(|name| {
                 let role = self.role(&name);
-                (name, role)
+                let registered = self
+                    .operators
+                    .get(&name)
+                    .is_some_and(|operator| !operator.passkeys.is_empty());
+                (name, role, registered)
             })
             .collect()
     }
@@ -344,10 +348,11 @@ impl App {
         self.auth.session(token).map(str::to_string)
     }
 
-    pub fn auth_info(&self, token: &str) -> Option<(String, Option<IdentityId>)> {
+    pub fn auth_info(&self, token: &str) -> Option<(String, Option<IdentityId>, Role)> {
         let username = self.auth.session(token)?.to_string();
         let linked = self.auth.linked_identity(&username);
-        Some((username, linked))
+        let role = self.auth.role(&username);
+        Some((username, linked, role))
     }
 
     pub(crate) fn persist_operator(&self, username: &str) {
@@ -456,10 +461,12 @@ pub async fn me(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
-    let (username, linked) = state
+    let (username, linked, role) = state
         .with(|app| app.auth_info(token))
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "invalid session token"))?;
-    Ok(Json(
-        json!({ "username": username, "linked_identity": linked }),
-    ))
+    Ok(Json(json!({
+        "username": username,
+        "role": role.as_str(),
+        "linked_identity": linked,
+    })))
 }

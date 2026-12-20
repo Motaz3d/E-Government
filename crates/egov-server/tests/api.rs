@@ -3067,3 +3067,94 @@ async fn operator_roles_survive_restart() {
         let _ = std::fs::remove_file(format!("{}{}", db.display(), suffix));
     }
 }
+
+#[tokio::test]
+async fn auth_me_exposes_operator_role() {
+    let state = AppState::new();
+    let auditor = state.grant_session_as("auditor1", Role::Auditor);
+    let citizen = state.grant_session_as("citizen1", Role::Citizen);
+    let app = router(state);
+
+    let me = |token: String| {
+        Request::builder()
+            .uri("/auth/me")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let response = app.clone().oneshot(me(auditor)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(json["username"], "auditor1");
+    assert_eq!(json["role"], "auditor");
+
+    let response = app.oneshot(me(citizen)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(json["username"], "citizen1");
+    assert_eq!(json["role"], "citizen");
+}
+
+#[tokio::test]
+async fn operator_list_marks_invited_operators_as_unregistered() {
+    let state = AppState::new();
+    let admin = session(&state);
+    let app = router(state);
+
+    // Pre-provision an operator before they register a passkey (invitation).
+    let invite = RequestEnvelope::new(
+        actor(),
+        "operator.role_set",
+        serde_json::json!({ "username": "registrar1", "role": "registrar" }),
+    );
+    let response = app
+        .clone()
+        .oneshot(post_json_auth("/api/requests", &invite, &admin))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+
+    let list = RequestEnvelope::new(actor(), "operator.list", serde_json::json!({}));
+    let response = app
+        .oneshot(post_json_auth("/api/requests", &list, &admin))
+        .await
+        .unwrap();
+    let envelope: ResponseEnvelope = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(envelope.status, Status::Ok);
+    let operators = envelope.payload["operators"].as_array().unwrap();
+    let entry = operators
+        .iter()
+        .find(|entry| entry["username"] == "registrar1")
+        .unwrap();
+    assert_eq!(entry["role"], "registrar");
+    assert_eq!(entry["registered"], false);
+}
+
+#[tokio::test]
+async fn operators_page_renders_role_management_ui() {
+    let app = router(AppState::new());
+    let response = app
+        .oneshot(Request::get("/operators").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body_string(response).await;
+    assert!(html.contains("Operators and roles"));
+    assert!(html.contains("operator.list"));
+    assert!(html.contains("operator.role_set"));
+    for role in [
+        "admin",
+        "registrar",
+        "officer",
+        "issuer",
+        "auditor",
+        "citizen",
+    ] {
+        assert!(
+            html.contains(&format!("value=\"{role}\"")),
+            "missing role option {role}"
+        );
+    }
+}

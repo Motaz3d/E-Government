@@ -6,6 +6,7 @@ use egov_core::application::Application;
 use egov_core::event_log::SignedEvent;
 use egov_core::identity::{Identity, IdentityId};
 use egov_core::payment::Payment;
+use egov_core::rbac::Role;
 use egov_core::vc::SignedCredential;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 
@@ -69,13 +70,14 @@ tr:last-child td { border-bottom: none; }
 code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
 form.inline { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: flex-end; margin-bottom: 1.25rem; }
 form.inline label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; color: var(--muted); }
-input[type="text"] {
+input[type="text"], select {
   padding: 0.5rem 0.6rem;
   border: 1px solid var(--border);
   border-radius: 6px;
   font-size: 0.9rem;
   min-width: 220px;
 }
+select { min-width: 140px; }
 button {
   padding: 0.55rem 1rem;
   border: none;
@@ -99,7 +101,8 @@ pre {
   font-size: 0.82rem;
 }
 .empty { color: var(--muted); font-style: italic; }
-#auth-status, #app-status { margin-top: 1rem; font-weight: 600; }
+#auth-status, #app-status, #op-status { margin-top: 1rem; font-weight: 600; }
+td select { margin-right: 0.5rem; }
 "#;
 
 const AUTH_JS: &str = r#"
@@ -180,10 +183,21 @@ async function loginPasskey() {
     const result = await finish.json();
     if (finish.ok) {
       localStorage.setItem('egov_session', result.session_token);
-      setStatus('Signed in as ' + username, result);
+      await showCurrentSession();
     } else setStatus('Login failed', result);
   } catch (err) { setStatus('Error: ' + err.message); }
 }
+async function showCurrentSession() {
+  const token = localStorage.getItem('egov_session');
+  if (!token) return;
+  try {
+    const resp = await fetch('/auth/me', { headers: { 'Authorization': 'Bearer ' + token } });
+    if (!resp.ok) { localStorage.removeItem('egov_session'); return; }
+    const me = await resp.json();
+    setStatus('Signed in as ' + me.username + ' (' + me.role + ')', me);
+  } catch (err) { setStatus('Error: ' + err.message); }
+}
+showCurrentSession();
 "#;
 
 const APPLICATIONS_JS: &str = r#"
@@ -228,6 +242,103 @@ async function payFee(applicationId, payerId) {
 }
 "#;
 
+const OPERATORS_JS: &str = r#"
+function opStatus(msg) {
+  const el = document.getElementById('op-status');
+  if (el) el.textContent = msg;
+}
+async function opMe() {
+  const token = localStorage.getItem('egov_session');
+  if (!token) return null;
+  const resp = await fetch('/auth/me', { headers: { 'Authorization': 'Bearer ' + token } });
+  if (!resp.ok) return null;
+  return await resp.json();
+}
+async function opSend(action, payload) {
+  const token = localStorage.getItem('egov_session');
+  if (!token) { opStatus('Sign in at /auth first to get a session token.'); return null; }
+  const body = {
+    id: crypto.randomUUID(),
+    actor: 'did:egov:00000000000000000000000000000000',
+    action: action,
+    payload: payload,
+    issued_at: new Date().toISOString()
+  };
+  const resp = await fetch('/api/requests', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+    body: JSON.stringify(body)
+  });
+  const data = await resp.json();
+  if (data.status === 'ok') return data.payload;
+  opStatus('Rejected: ' + ((data.payload && data.payload.reason) || data.status));
+  return null;
+}
+async function setRole(username, role) {
+  const result = await opSend('operator.role_set', { username: username, role: role });
+  if (result) {
+    opStatus('Role for ' + result.username + ' set to ' + result.role);
+    loadOperators();
+  }
+}
+async function assignRole() {
+  const username = document.getElementById('op-username').value.trim();
+  const role = document.getElementById('op-role').value;
+  if (!username) { opStatus('Enter a username.'); return; }
+  const result = await opSend('operator.role_set', { username: username, role: role });
+  if (result) {
+    opStatus('Invited ' + result.username + ' as ' + result.role);
+    document.getElementById('op-username').value = '';
+    loadOperators();
+  }
+}
+async function loadOperators() {
+  const me = await opMe();
+  const isAdmin = !!me && me.role === 'admin';
+  document.getElementById('op-assign-card').hidden = !isAdmin;
+  const data = await opSend('operator.list', {});
+  if (!data) return;
+  const tbody = document.getElementById('operators-body');
+  tbody.textContent = '';
+  for (const operator of data.operators) {
+    const tr = document.createElement('tr');
+    const name = document.createElement('td');
+    name.className = 'mono';
+    name.textContent = operator.username;
+    tr.appendChild(name);
+    const role = document.createElement('td');
+    role.textContent = operator.role;
+    tr.appendChild(role);
+    const passkey = document.createElement('td');
+    passkey.textContent = operator.registered ? 'registered' : 'invited (no passkey yet)';
+    tr.appendChild(passkey);
+    const action = document.createElement('td');
+    if (isAdmin) {
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', 'Role for ' + operator.username);
+      for (const option of document.getElementById('op-role').options) {
+        const item = document.createElement('option');
+        item.value = option.value;
+        item.textContent = option.textContent;
+        if (option.value === operator.role) item.selected = true;
+        select.appendChild(item);
+      }
+      action.appendChild(select);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = 'Set role';
+      button.addEventListener('click', function () { setRole(operator.username, select.value); });
+      action.appendChild(button);
+    } else {
+      action.textContent = '—';
+    }
+    tr.appendChild(action);
+    tbody.appendChild(tr);
+  }
+}
+loadOperators();
+"#;
+
 fn layout(title: &str, content: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -250,6 +361,7 @@ fn layout(title: &str, content: Markup) -> Markup {
                         a href="/wallet" { "Wallet" }
                         a href="/events" { "Event log" }
                         a href="/certificates" { "Certificates" }
+                        a href="/operators" { "Operators" }
                         a href="/auth" { "Auth" }
                     }
                 }
@@ -591,6 +703,36 @@ pub fn auth_page() -> Markup {
             pre id="auth-result" {}
             noscript { p { "JavaScript is required for passkey authentication." } }
             script { (PreEscaped(AUTH_JS)) }
+        },
+    )
+}
+
+pub fn operators(roles: &[Role]) -> Markup {
+    layout(
+        "Operators",
+        html! {
+            h1 { "Operators and roles" }
+            p.lead { "Every operator signs in with a passkey at /auth; an admin assigns the role each one holds. Actions outside a role return forbidden." }
+            div.card id="op-assign-card" hidden {
+                h2 { "Assign a role" }
+                p { "Pre-provision a username that has not registered a passkey yet — the role applies as soon as they register at /auth." }
+                label { "Username" input type="text" id="op-username" placeholder="registrar1"; }
+                label { "Role"
+                    select id="op-role" {
+                        @for role in roles {
+                            option value=(role.as_str()) { (role.as_str()) }
+                        }
+                    }
+                }
+                button type="button" onclick="assignRole()" { "Assign role" }
+            }
+            p id="op-status" aria-live="polite" {}
+            table {
+                thead { tr { th { "Operator" } th { "Role" } th { "Passkey" } th { "Action" } } }
+                tbody id="operators-body" {}
+            }
+            noscript { p { "JavaScript is required to view and manage operators." } }
+            script { (PreEscaped(OPERATORS_JS)) }
         },
     )
 }
