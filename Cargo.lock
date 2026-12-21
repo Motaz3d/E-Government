@@ -792,6 +792,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "egov-ai"
+version = "0.1.0"
+dependencies = [
+ "egov-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
 name = "egov-core"
 version = "0.1.0"
 dependencies = [
@@ -819,6 +830,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "ed25519-dalek",
+ "egov-ai",
  "egov-core",
  "hex",
  "hmac 0.12.1",

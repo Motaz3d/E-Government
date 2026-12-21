@@ -3183,8 +3183,110 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/login/finish/{username}", post(auth::login_finish))
         .route("/auth/me", get(auth::me))
         .route("/healthz", get(healthz))
+        .route("/ai", get(ai_page))
+        .route("/api/ai/assistant", post(ai_assistant))
         .route("/api/requests", post(submit_request))
         .with_state(state)
+}
+
+#[derive(serde::Deserialize)]
+struct AiMessage {
+    message: String,
+}
+
+async fn ai_page() -> Html<String> {
+    page(templates::ai_assistant_page())
+}
+
+async fn ai_assistant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AiMessage>,
+) -> Json<serde_json::Value> {
+    let token = bearer_token(&headers).map(str::to_string);
+    let (role, actor) = state.with(|app| {
+        let info = token.as_deref().and_then(|t| app.auth_info(t));
+        let role = info.as_ref().map(|(_, _, r)| *r).unwrap_or(Role::Citizen);
+        let actor = info
+            .as_ref()
+            .and_then(|(_, id, _)| id.clone())
+            .unwrap_or_else(|| IdentityId::derive("ai-guest"));
+        (role, actor)
+    });
+
+    let user = body.message.trim().to_string();
+    if user.is_empty() {
+        return Json(json!({ "reply": "اكتب سؤالك أولاً." }));
+    }
+
+    let client = egov_ai::SidecarClient::new(egov_ai::AiConfig::default());
+    let system = egov_ai::build_system_prompt(role);
+    let content = match client.chat(&system, &user) {
+        Ok(content) => content,
+        Err(err) => {
+            tracing::warn!("AI sidecar unavailable: {err}");
+            return Json(json!({
+                "reply": "عذراً، خدمة المساعد المحلي غير متاحة الآن. تأكد من تشغيل خادم النموذج (llama-server / Ollama).",
+                "error": err.to_string(),
+            }));
+        }
+    };
+
+    let intent = match egov_ai::parse_intent(&content) {
+        Ok(intent) => intent,
+        Err(_) => egov_ai::AssistantIntent::Reply(content),
+    };
+
+    match intent {
+        egov_ai::AssistantIntent::Reply(reply) => {
+            state.with(|app| {
+                app.append_event(
+                    "ai.assistant",
+                    actor.clone(),
+                    json!({ "role": role.as_str(), "message": user, "outcome": "reply" }),
+                )
+            });
+            Json(json!({ "reply": reply }))
+        }
+        egov_ai::AssistantIntent::Action { action, params } => {
+            if !egov_ai::is_allowed_readonly(&action) {
+                state.with(|app| {
+                    app.append_event(
+                        "ai.assistant",
+                        actor.clone(),
+                        json!({ "role": role.as_str(), "message": user, "action": action, "outcome": "denied" }),
+                    )
+                });
+                return Json(json!({
+                    "reply": "أستطيع فقط القراءة والاستعلام، لا تنفيذ هذا الإجراء.",
+                    "action": action,
+                    "denied": true,
+                }));
+            }
+
+            let request = RequestEnvelope::new(actor.clone(), action.clone(), params.clone());
+            let response = state.with(|app| app.handle_with_auth(&request, token.as_deref()));
+            state.with(|app| {
+                app.append_event(
+                    "ai.assistant",
+                    actor.clone(),
+                    json!({
+                        "role": role.as_str(),
+                        "message": user,
+                        "action": action,
+                        "status": response.status,
+                        "outcome": "executed",
+                    }),
+                )
+            });
+            Json(json!({
+                "action": action,
+                "params": params,
+                "status": response.status,
+                "result": response.payload,
+            }))
+        }
+    }
 }
 
 fn page(markup: Markup) -> Html<String> {

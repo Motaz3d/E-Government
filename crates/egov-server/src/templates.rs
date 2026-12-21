@@ -736,3 +736,41 @@ pub fn operators(roles: &[Role]) -> Markup {
         },
     )
 }
+
+const AI_ASSISTANT_JS: &str = r#"
+async function askAi() {
+  const msg = document.getElementById('ai-msg').value;
+  const out = document.getElementById('ai-out');
+  out.textContent = '…';
+  try {
+    const res = await fetch('/api/ai/assistant', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: msg }),
+    });
+    const data = await res.json();
+    out.textContent = JSON.stringify(data, null, 2);
+  } catch (e) {
+    out.textContent = 'Error: ' + e;
+  }
+}
+"#;
+
+pub fn ai_assistant_page() -> Markup {
+    layout(
+        "AI Assistant",
+        html! {
+            h1 { "AI Assistant (local)" }
+            p.lead { "A small, local, read-only assistant. It can retrieve and verify information, never change it." }
+            div.card {
+                label { "Your question"
+                    textarea id="ai-msg" rows="3" placeholder="مثال: ما حالة طلبي؟ / What is my application status?" {}
+                }
+                button type="button" onclick="askAi()" { "Ask" }
+                pre id="ai-out" style="white-space:pre-wrap;background:#f6f7f9;padding:1rem;border-radius:6px;min-height:3rem;" { "" }
+            }
+            noscript { p { "JavaScript is required to use the assistant." } }
+            script { (PreEscaped(AI_ASSISTANT_JS)) }
+        },
+    )
+}

@@ -48,6 +48,7 @@ git push
 crates/
   egov-core/     # primitives: identity, request/response envelope, signed event log
   egov-server/   # axum + Maud SSR + HTMX web layer and JSON request API
+  egov-ai/       # local, read-only AI assistant layer (sidecar client, prompt, action parsing)
 ```
 
 ## Run locally
@@ -58,13 +59,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 Endpoints: `/` overview, `/identities` civil registry, `/applications` administrative workflow,
 `/events` signed event log, `/certificates` issued credentials, `/auth` passkey sign-in,
-`/healthz` status JSON, `POST /api/requests` envelope API.
+`/healthz` status JSON, `POST /api/requests` envelope API, `/ai` AI assistant page,
+`POST /api/ai/assistant` local AI assistant.
 
 Environment:
 - `EGOV_DB` — SQLite database path (default `egov.db`; identities, signed events, operators, sessions).
 - `EGOV_KEY_PASSPHRASE` — passphrase for at-rest encryption of signing keys (Argon2id + AES-256-GCM).
 - `EGOV_BOOTSTRAP_ADMIN` — operator username promoted to `admin` on startup when it has no recorded role (bootstrap for existing deployments; the first passkey operator registered on a fresh database becomes `admin` automatically).
 - `WEBAUTHN_RP_ID` / `WEBAUTHN_ORIGIN` — WebAuthn relying party (defaults `localhost` / `http://localhost:3000`).
+- `EGOV_AI_ENDPOINT` — base URL of the OpenAI-compatible model sidecar (default `http://127.0.0.1:8080/v1`).
+- `EGOV_AI_MODEL` — model identifier understood by the sidecar (default `qwen3:1.7b`).
 - `PAYMENT_PROVIDER` — `mock` (default) | `sepa` (ISO 20022 pain.001 + IBAN validation) | `psd2` (skeleton) | `stripe` (PaymentIntent, test mode).
 - `SEPA_CREDITOR_IBAN` / `SEPA_CREDITOR_NAME` — creditor details for the SEPA provider.
 - `SEPA_GATEWAY_URL` — optional gateway endpoint to submit the pain.001 XML.
@@ -127,7 +131,7 @@ and **roles** (RBAC for operators: registrar / officer / issuer / auditor / admi
 
 SBOM: CI generates CycloneDX JSON (`cargo cyclonedx`) and uploads it as an artifact.
 
-Docs: [compliance](docs/compliance.md) · [funding](docs/funding.md) · [payment runbook](docs/payment-runbook.md) · [audit readiness](docs/audit-readiness.md).
+Docs: [compliance](docs/compliance.md) · [funding](docs/funding.md) · [payment runbook](docs/payment-runbook.md) · [audit readiness](docs/audit-readiness.md) · [AI assistant](docs/ai-assistant.md).
 
 Passkey auth (`/auth` page): `POST /auth/register/start`, `POST /auth/register/finish/{username}`,
 `POST /auth/login/start/{username}`, `POST /auth/login/finish/{username}`, `GET /auth/me`
@@ -138,6 +142,26 @@ Manual browser test (passkeys require a real authenticator):
 2. Register a passkey (Touch ID / Windows Hello / security key), then sign in.
 3. Link the operator to a civil identity: `POST /api/requests` with action `identity.link`
    and the session token — mirroring the EU Digital Identity Wallet binding (eIDAS-lite).
+
+## AI Assistant (local, read-only)
+
+A small, self-hosted assistant lets **citizens and officers** talk to the platform in plain Arabic or English. It is a natural-language front-end over `POST /api/requests`: the model never touches the database — it only proposes a request that the server authorizes and audits like any other.
+
+**What the model offers (services):**
+- **Ask in your language.** A citizen asks "ما حالة طلبي؟" / "What is the status of my application?" instead of learning action names and JSON.
+- **Guided retrieval.** The assistant maps the question to a read-only action (`application.get`, `certificate.status_list`, `wallet.list`, `service.discover`, `event.verify`, …) and returns the result.
+- **Service discovery.** Explains which services exist, what they need, and how to apply.
+- **Verification.** Checks certificates, signed documents, timestamps and data exchanges.
+- **Officer help.** Officers get the same read-only assistant scoped by their role to find records and verify data faster.
+
+**Why it matters for e-government:**
+- **Sovereign & local.** Runs on-premise (Qwen3-1.7B, GGUF Q4, ~1.1 GB) — no data leaves the server, no external API.
+- **Safe by construction.** Read-only allow-list; every AI action goes through the existing RBAC + signed event log (tagged `ai.assistant`); it cannot mutate state.
+- **Auditable.** Every interaction is a signed, hash-chained event.
+- **Inclusive.** Lowers the technical/literacy barrier (natural language, Arabic + English) and supports WCAG-friendly access.
+- **Cheap.** A small quantized model runs on modest hardware.
+
+Run it: `bash scripts/fetch-model.sh`, start `llama-server` (or Ollama) on `127.0.0.1:8080`, then `cargo run -p egov-server` and open `/ai`. See [docs/ai-assistant.md](docs/ai-assistant.md).
 
 ## License
 [EUPL-1.2](LICENSE) — European Union Public Licence v1.2 (free/libre, strong copyleft, EU-governance friendly).
